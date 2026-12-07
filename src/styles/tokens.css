@@ -1,0 +1,40 @@
+/* Museum-Grade OLED Obsidian Design Tokens */
+:root {
+  --bg-obsidian: #0A0C0F;
+  --bg-slate: #11151B;
+  --bg-card: #161B23;
+  --bg-elevated: #1D232E;
+  --bg-glass: rgba(12, 15, 20, 0.82);
+
+  --ink-primary: #F2EDE4;
+  --ink-secondary: #ABA497;
+  --ink-muted: #7C776D;
+
+  --gold: #C8A45D;
+  --gold-bright: #E2C07A;
+  --gold-dim: rgba(200, 164, 93, 0.16);
+  --gold-border: rgba(200, 164, 93, 0.28);
+
+  --border-hairline: rgba(242, 237, 228, 0.09);
+  --border-strong: rgba(242, 237, 228, 0.18);
+
+  --status-live: #34D399;
+  --status-snap: #FBBF24;
+  --status-offline: #94A3B8;
+  --status-danger: #F87171;
+  --status-advisory: #F59E0B;
+
+  --font-serif: Georgia, "Noto Serif SC", "Songti SC", "STSong", serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --radius-pill: 999px;
+
+  --topbar-h: 58px;
+  --tabbar-h: 66px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}

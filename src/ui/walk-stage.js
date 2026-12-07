@@ -1,0 +1,1503 @@
+/**
+ * Consolidated v3 Single-Stage Walk View + Slide-Up Unified Chat Overlay + Persistent Composer Dock
+ *
+ * Clean, zero-duplication museum UX:
+ * 1) Room Card: room info + interactive Room-Level Next Route Highlight hint (tap to expand walking cue)
+ *    + nearby open rooms + in-room filter (NO duplicate "选厅" or "拍画" buttons!)
+ * 2) Swipe Artwork Deck + Featured Bilingual Artwork Card:
+ *    - Precision hotspots + 3 consolidated actions: [🎧 听讲解] [打卡] [下一幅必看 →]
+ *    - 3-tier stories (30s Hook / 90s Story / 30s Visual Hunt) + instant offline Q&A chips
+ * 3) Slide-Up Unified Conversation Overlay (#chat-sheet):
+ *    - Swipe UP to open, swipe DOWN to hide (or tap drag handle)
+ *    - Shares ONE unified scrolling transcript between Text/ASR, Photo Q&A, Local Visual Match, and Live Voice
+ *    - Keyed strictly by artwork.id primary key in localStorage (auto-swaps cleanly across artworks!)
+ *    - Hosts compact inline rear camera viewfinder ONLY when user taps bottom-left 📷
+ * 4) Persistent Bottom Composer Dock (#composer-dock — layout NEVER shifts!):
+ *    [📷 Camera] [🖼️ Photo] [ Input text ... 🎤 ASR  ➤ Send ] [🎙️ Live (hands-free continuous toggle)]
+ */
+
+import { clear, el, showToast } from "./dom.js";
+
+export class WalkStageView {
+  constructor(stageEl, sheetEl, dockEl, ctx) {
+    this.stageEl = stageEl;
+    this.sheetEl = sheetEl;
+    this.dockEl = dockEl;
+    this.ctx = ctx;
+
+    this.selectedArtworkId = null;
+    this.highlightedCatalogArk = "";
+    this.inRoomFilter = "";
+    this.activeTier = "hook"; // "hook" | "story" | "details"
+    this.activeHotspotIdx = 0;
+    this.openQaIdx = new Set();
+    this.routeCueExpanded = false;
+    this.roomCatalogCache = new Map();
+
+    // Slide-Up Conversation Overlay & Unified Composer State
+    this.chatOpen = false;
+    this.cameraOpen = false;
+    this.liveActive = false; // Hands-free continuous Gemini 4 Live toggle
+    this.micActive = false;
+    this.asrListening = false;
+    this.asrRec = null;
+    this.pendingPhotoB64 = "";
+    this.composerDraft = "";
+    this.asking = false;
+
+    // Live streaming state rendered directly inside the unified overlay feed
+    this.liveSubtitle = "";
+    this.liveUserText = "";
+    this.thinkingActive = false;
+
+    // Persistent video element so DOM refreshes don't interrupt camera stream
+    this.videoEl = el("video", {
+      class: "inline-camera-video",
+      autoplay: true,
+      muted: true,
+      playsinline: true,
+    });
+    this.ctx.camera.attachVideo(this.videoEl);
+
+    this.#bindDockSwipeGesture();
+  }
+
+  getActiveArtwork() {
+    const room = this.ctx.positioning.getRoom();
+    if (!room) return null;
+    const arts = this.ctx.catalog.getMasterpiecesInRoom(room.room);
+    if (arts.length) {
+      return arts.find((a) => a.id === this.selectedArtworkId) || arts[0];
+    }
+    if (this.ctx.currentArtwork && String(this.ctx.currentArtwork.room) === String(room.room)) {
+      return this.ctx.currentArtwork;
+    }
+    return null;
+  }
+
+  getActiveChatKey() {
+    const art = this.getActiveArtwork();
+    if (art?.id) return art.id;
+    const room = this.ctx.positioning.getRoom();
+    return `room-${room?.room || "703"}`;
+  }
+
+  selectArtwork(artId) {
+    this.selectedArtworkId = artId;
+    this.highlightedCatalogArk = "";
+    this.activeTier = "hook";
+    this.activeHotspotIdx = 0;
+    this.openQaIdx.clear();
+    this.pendingPhotoB64 = "";
+    this.liveSubtitle = "";
+    this.liveUserText = "";
+    this.render();
+  }
+
+  focusCatalogEntry(ark) {
+    this.highlightedCatalogArk = String(ark || "");
+    this.selectedArtworkId = null;
+    this.render();
+  }
+
+  onRoomChanged() {
+    this.selectedArtworkId = null;
+    this.highlightedCatalogArk = "";
+    this.inRoomFilter = "";
+    this.activeTier = "hook";
+    this.activeHotspotIdx = 0;
+    this.openQaIdx.clear();
+    this.routeCueExpanded = false;
+    this.pendingPhotoB64 = "";
+    this.liveSubtitle = "";
+    this.liveUserText = "";
+    this.render();
+  }
+
+  openChatSheet() {
+    this.chatOpen = true;
+    this.renderChatSheet();
+  }
+
+  closeChatSheet() {
+    this.chatOpen = false;
+    this.renderChatSheet();
+  }
+
+  toggleChatSheet() {
+    this.chatOpen = !this.chatOpen;
+    this.renderChatSheet();
+  }
+
+  setLiveSubtitle(text) {
+    this.liveSubtitle = text;
+    if (text && !this.chatOpen) this.chatOpen = true;
+    this.renderChatSheet();
+  }
+
+  setLiveUserText(text) {
+    this.liveUserText = text;
+    if (text && !this.chatOpen) this.chatOpen = true;
+    this.renderChatSheet();
+  }
+
+  setThinkingActive(active) {
+    this.thinkingActive = Boolean(active);
+    this.renderChatSheet();
+  }
+
+  setMicActive(active) {
+    this.micActive = Boolean(active);
+    this.renderChatSheet();
+    this.renderDock();
+  }
+
+  async openCameraInline({ synthetic = false } = {}) {
+    this.cameraOpen = true;
+    this.chatOpen = true;
+    this.renderChatSheet();
+    this.renderDock();
+    const art = this.getActiveArtwork();
+    const ok = synthetic
+      ? await this.ctx.camera.startSyntheticFeed(this.videoEl, art)
+      : await this.ctx.camera.start(this.videoEl);
+    if (ok) {
+      this.ctx.positioning.enableCompass();
+      this.ctx.camera.startFrameLoop((b64) => {
+        if (this.ctx.live.isConnected()) {
+          this.ctx.live.sendVideoFrame(b64);
+        }
+      }, 1000);
+    }
+    this.renderChatSheet();
+    this.renderDock();
+    return ok;
+  }
+
+  closeCameraInline() {
+    this.cameraOpen = false;
+    this.ctx.camera.stop(true);
+    this.renderChatSheet();
+    this.renderDock();
+  }
+
+  /**
+   * Hands-free continuous Gemini 4 Live toggle:
+   * - Single tap turns ON continuous conversation (no holding required!)
+   * - Keeps bottom camera & photo buttons + typing input intact
+   * - Seeds this artwork's existing typed chat history into Live for seamless continuation!
+   */
+  async enterLiveMode({ skipMic = false } = {}) {
+    if (this.ctx.getPrefs().execMode === "local") {
+      this.ctx.updatePrefs({ execMode: "api", offlineLock: false });
+      showToast("已切到 API 模式，正在连接 Gemini 4 Live...");
+    }
+    this.liveActive = true;
+    this.chatOpen = true;
+    this.ctx.audioPlayer.stop();
+    this.renderChatSheet();
+    this.renderDock();
+
+    const room = this.ctx.positioning.getRoom();
+    const art = this.getActiveArtwork();
+    const peers = room ? this.ctx.catalog.getMasterpiecesInRoom(room.room) : [];
+    const ok = await this.ctx.live.connect(room, art, {
+      waitReady: true,
+      roomArtworks: peers,
+    });
+    if (!ok) {
+      this.liveActive = false;
+      this.renderChatSheet();
+      this.renderDock();
+      return false;
+    }
+
+    // Seed existing per-artwork chat history into Gemini 4 Live so conversation continues smoothly!
+    const history = this.ctx.getArtworkChat(this.getActiveChatKey());
+    if (history.length) {
+      this.ctx.live.seedConversationHistory(history);
+    }
+
+    // Automatically open hands-free continuous mic (no press-and-hold needed!)
+    const micOk = skipMic ? false : await this.ctx.live.startMic({ muted: false });
+    this.liveSubtitle = micOk
+      ? this.ctx.getPrefs().langMode === "en"
+        ? "Hands-free Live is ON — just speak, type, or snap a photo anytime."
+        : "Gemini 4 Live 自由对话已开启——直接开口说话即可，也能随时打字或开左下角 📷 给我看画。"
+      : skipMic
+      ? "Gemini 4 Live 已连线（模拟模式 · 支持文字与 1fps 视频流）。"
+      : "Live 已连线（麦克风未授权，可直接打字或开 📷 互动）。";
+    this.renderChatSheet();
+    this.renderDock();
+    return true;
+  }
+
+  exitLiveMode() {
+    this.liveActive = false;
+    this.thinkingActive = false;
+    this.liveSubtitle = "";
+    this.liveUserText = "";
+    this.ctx.live.disconnect();
+    this.renderChatSheet();
+    this.renderDock();
+  }
+
+  toggleLiveMode() {
+    if (this.liveActive || this.ctx.live.isConnected()) {
+      this.exitLiveMode();
+    } else {
+      this.enterLiveMode();
+    }
+  }
+
+  /* ---------- Main Stage Render ---------- */
+
+  render() {
+    const room = this.ctx.positioning.getRoom();
+    if (!room) return;
+    const prevScroll = this.stageEl.scrollTop;
+    clear(this.stageEl);
+
+    const prefs = this.ctx.getPrefs();
+    const langMode = prefs.langMode || "zh";
+    const isClosed = room.status === "closed";
+    const allRoomArts = this.ctx.catalog.getMasterpiecesInRoom(room.room);
+    const nearbyRooms = this.ctx.catalog.getNearbyRooms(room.room, 6);
+
+    // 1) Consolidated Room Card (NO duplicate 选厅 / 拍画 buttons!)
+    const roomChildren = [
+      el("div", { class: "room-bar-top" }, [
+        el("div", { style: { minWidth: "0" } }, [
+          el("div", {
+            class: "section-eyebrow",
+            text: `${room.wing} · L${room.level} · Salle ${room.room}${isClosed ? " · 2026 闭馆" : ""}`,
+          }),
+          el("h1", { class: "serif-title room-bar-title", text: room.name }),
+          el("div", {
+            class: "room-bar-sub",
+            text: isClosed
+              ? "该展厅 2026 年 12 月闭馆，请点下方路线或相邻开放厅继续逛"
+              : `本厅在展 ${room.count} 件藏品 · 精讲 ${allRoomArts.length} 件`,
+          }),
+        ]),
+      ]),
+    ];
+
+    // Room-Level Next Route Highlight Hint (tap to expand walking directions!)
+    const routeHint = this.#renderRoomRouteHint(room);
+    if (routeHint) roomChildren.push(routeHint);
+
+    // In-room filter only when multiple works exist
+    if (!isClosed && (allRoomArts.length > 1 || room.count > 1)) {
+      const filterInput = el("input", {
+        id: "inroom-artwork-filter",
+        name: "inroomFilter",
+        class: "inroom-filter-input",
+        type: "search",
+        value: this.inRoomFilter,
+        placeholder:
+          langMode === "en"
+            ? `Filter Salle ${room.room} by # / title / ID`
+            : `在 ${room.room} 室输序号/画名/馆藏号，或左右滑卡片`,
+      });
+      filterInput.addEventListener("input", () => {
+        this.inRoomFilter = filterInput.value;
+        this.#renderArtworkSection(artSectionHost, room, allRoomArts, langMode, isClosed);
+      });
+      roomChildren.push(el("div", { class: "inroom-filter-row" }, [filterInput]));
+    }
+
+    if (nearbyRooms.length) {
+      roomChildren.push(
+        el(
+          "div",
+          { class: "room-nav-strip" },
+          nearbyRooms.map((nr) =>
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-sm",
+                type: "button",
+                onClick: () => this.ctx.goToRoomKey(nr.id, "nearby"),
+              },
+              [
+                `→ ${nr.room}${
+                  this.ctx.catalog.getMasterpiecesInRoom(nr.room).length ? " ★" : ""
+                }`,
+              ]
+            )
+          )
+        )
+      );
+    }
+
+    this.stageEl.appendChild(el("div", { class: "card card-gold room-bar" }, roomChildren));
+
+    // 2) Artwork Deck + Featured Bilingual Card (clean, zero duplicate chat/camera boxes)
+    const artSectionHost = el("div");
+    this.stageEl.appendChild(artSectionHost);
+    this.#renderArtworkSection(artSectionHost, room, allRoomArts, langMode, isClosed);
+
+    this.stageEl.scrollTop = prevScroll;
+    this.renderChatSheet();
+    this.renderDock();
+  }
+
+  /**
+   * Room-Level Next Route Highlight Wayfinder:
+   * Tap to expand exact walking directions & earbud tip, plus 1-tap jump to the next stop!
+   */
+  #renderRoomRouteHint(room) {
+    const info = this.ctx.getNextRouteStopForRoom(room);
+    if (!info || !info.nextStop) return null;
+    const { currentStop, nextStop, totalStops } = info;
+    const label = currentStop
+      ? `🧭 路线 ${currentStop.step}/${totalStops} · 下一站：Salle ${nextStop.room} ${nextStop.title}`
+      : `🧭 3h 推荐下一站：Salle ${nextStop.room} ${nextStop.title} (${nextStop.wing} L${nextStop.level})`;
+
+    const box = el("div", { class: "route-hint-box" }, [
+      el(
+        "button",
+        {
+          class: "route-hint-toggle",
+          type: "button",
+          "aria-expanded": String(this.routeCueExpanded),
+          onClick: () => {
+            this.routeCueExpanded = !this.routeCueExpanded;
+            this.render();
+          },
+        },
+        [
+          el("span", { class: "route-hint-text", text: label }),
+          el("span", { class: "route-hint-caret", text: this.routeCueExpanded ? "收起 ▴" : "怎么走 ▾" }),
+        ]
+      ),
+    ]);
+
+    if (this.routeCueExpanded) {
+      const transit = this.ctx.positioning.computeTransitAdvice(
+        room,
+        this.ctx.catalog.getRoomByNumber(nextStop.room)
+      );
+      box.appendChild(
+        el("div", { class: "route-hint-body" }, [
+          el("div", {
+            class: "route-hint-cue",
+            text: `怎么走：${nextStop.walkingCue}`,
+          }),
+          transit ? el("div", { class: "route-hint-transit", text: transit }) : null,
+          nextStop.earbudTip
+            ? el("div", { class: "route-hint-tip", text: `看点提示：${nextStop.earbudTip}` })
+            : null,
+          nextStop.advisory
+            ? el("div", { class: "route-hint-advisory", text: `2026 提醒：${nextStop.advisory}` })
+            : null,
+          el("div", { class: "route-hint-actions" }, [
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-gold pill-btn-sm",
+                type: "button",
+                onClick: () => {
+                  if (currentStop) this.ctx.markStopCompleted(currentStop.step);
+                  this.ctx.goToRoom(nextStop.room, "route_next");
+                },
+              },
+              [`前往 Salle ${nextStop.room} →`]
+            ),
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-ghost pill-btn-sm",
+                type: "button",
+                onClick: () => this.ctx.openRouteDrawer("tour"),
+              },
+              ["查看全程 15 站"]
+            ),
+          ]),
+        ])
+      );
+    }
+
+    return box;
+  }
+
+  #renderArtworkSection(host, room, allRoomArts, langMode, isClosed) {
+    clear(host);
+    if (isClosed) {
+      host.appendChild(
+        el("div", { class: "card" }, [
+          el("div", { class: "section-eyebrow", text: "2026 闭馆提醒" }),
+          el("div", {
+            style: { fontSize: "14px", marginBottom: "10px" },
+            text: room.advisory || "该展厅当前处于闭馆状态，请点上方推荐下一站或相邻开放展厅继续游览。",
+          }),
+          el(
+            "button",
+            {
+              class: "pill-btn pill-btn-gold pill-btn-sm",
+              type: "button",
+              onClick: () => this.ctx.openRouteDrawer("tour"),
+            },
+            ["打开 3h 开放路线"]
+          ),
+        ])
+      );
+      return;
+    }
+
+    const q = this.inRoomFilter.trim().toLowerCase();
+    const filteredArts = !q
+      ? allRoomArts
+      : allRoomArts.filter((a, idx) => {
+          const hay = `${idx + 1} #${idx + 1} ${a.id} ${a.ark} ${a.titleZh || ""} ${a.titleEn || ""} ${a.titleOfficial || ""} ${a.artistZh || ""} ${a.artistEn || ""} ${a.artist || ""}`.toLowerCase();
+          return hay.includes(q);
+        });
+
+    if (filteredArts.length > 0) {
+      let current =
+        filteredArts.find((a) => a.id === this.selectedArtworkId) || filteredArts[0];
+      if (this.selectedArtworkId !== current.id) {
+        this.selectedArtworkId = current.id;
+        this.activeHotspotIdx = 0;
+        this.openQaIdx.clear();
+        this.ctx.onArtworkFocus(current);
+      }
+
+      if (filteredArts.length > 1 || q) {
+        host.appendChild(
+          el(
+            "div",
+            { class: "artwork-deck", role: "listbox", "aria-label": "本厅作品横向列表" },
+            filteredArts.map((art, idx) =>
+              el(
+                "button",
+                {
+                  class: `art-thumb-card ${art.id === current.id ? "active" : ""}`,
+                  type: "button",
+                  onClick: () => {
+                    this.selectedArtworkId = art.id;
+                    this.activeTier = "hook";
+                    this.activeHotspotIdx = 0;
+                    this.openQaIdx.clear();
+                    this.pendingPhotoB64 = "";
+                    this.liveSubtitle = "";
+                    this.liveUserText = "";
+                    this.ctx.onArtworkFocus(art);
+                    this.#renderArtworkSection(host, room, allRoomArts, langMode, isClosed);
+                    this.renderChatSheet();
+                    this.renderDock();
+                  },
+                },
+                [
+                  el("div", { class: "art-thumb-img-wrap" }, [
+                    el("img", {
+                      class: "art-thumb-img",
+                      src: art.thumb || "./assets/icons/icon.svg",
+                      alt: langMode === "en" ? art.titleEn || art.titleZh : art.titleZh || art.titleEn,
+                      loading: "lazy",
+                    }),
+                    el("span", { class: "art-thumb-idx", text: `#${idx + 1}` }),
+                    art.audioUrl ? el("span", { class: "art-thumb-audio-tag", text: "HD" }) : null,
+                  ]),
+                  el("div", { class: "art-thumb-caption" }, [
+                    el("div", {
+                      class: "art-thumb-title",
+                      text: langMode === "en" ? art.titleEn || art.titleZh : art.titleZh || art.titleEn,
+                    }),
+                  ]),
+                ]
+              )
+            )
+          )
+        );
+      }
+
+      host.appendChild(this.#renderMasterpieceCard(current, room, langMode));
+    } else {
+      host.appendChild(this.#renderCatalogFallbackCard(room, q));
+    }
+  }
+
+  #renderMasterpieceCard(art, room, langMode) {
+    const hotspots = Array.isArray(art.hotspots) ? art.hotspots : [];
+    const activeSpot = hotspots[this.activeHotspotIdx] || null;
+    const qaList = Array.isArray(art.qa) ? art.qa : [];
+    const isVisited = this.ctx.isArtworkVisited(art.id);
+    const audioLang = langMode === "en" ? "en" : "zh";
+    const hasOfflineMp3 = audioLang === "zh" ? Boolean(art.audioUrl) : Boolean(art.audioUrlEn);
+    const nextHighlight = this.ctx.getNextHighlightArtwork(art);
+
+    const media = el("div", { class: "hero-art-media" }, [
+      el("div", { class: "hero-art-frame" }, [
+        el("img", {
+          src: art.thumb || "./assets/icons/icon.svg",
+          alt: langMode === "en" ? art.titleEn || art.titleZh : art.titleZh || art.titleEn,
+        }),
+        ...hotspots.map((hs, idx) =>
+          el(
+            "button",
+            {
+              class: `hotspot-pin ${idx === this.activeHotspotIdx ? "active" : ""}`,
+              type: "button",
+              style: {
+                left: `${Math.max(7, Math.min(93, (hs.x || 0.5) * 100))}%`,
+                top: `${Math.max(8, Math.min(92, (hs.y || 0.5) * 100))}%`,
+              },
+              "aria-label": `Detail ${idx + 1}`,
+              onClick: () => {
+                this.activeHotspotIdx = idx;
+                this.render();
+              },
+            },
+            [String(idx + 1)]
+          )
+        ),
+      ]),
+    ]);
+
+    const spotTitle = activeSpot
+      ? langMode === "en"
+        ? activeSpot.labelEn || activeSpot.label
+        : langMode === "bi"
+        ? `${activeSpot.label} · ${activeSpot.labelEn || ""}`
+        : activeSpot.label
+      : "";
+    const spotNote = activeSpot
+      ? langMode === "en"
+        ? activeSpot.noteEn || activeSpot.note
+        : langMode === "bi"
+        ? `${activeSpot.note}\n${activeSpot.noteEn || ""}`
+        : activeSpot.note
+      : "";
+
+    const primaryTitle = langMode === "en" ? art.titleEn || art.titleZh : art.titleZh || art.titleEn;
+    const secondaryTitle =
+      langMode === "bi"
+        ? art.titleEn || art.titleOfficial
+        : langMode === "en"
+        ? art.titleZh
+        : art.titleEn;
+
+    const storyZh = art[this.activeTier] || art.story || art.hook || "";
+    const tierEnMap = { hook: art.hookEn, story: art.storyEn, details: art.detailsEn };
+    const storyEn = tierEnMap[this.activeTier] || art.storyEn || art.hookEn || "";
+
+    const nextBtnText = nextHighlight
+      ? nextHighlight.sameRoom
+        ? `下一幅：${(nextHighlight.artwork.titleZh || nextHighlight.artwork.titleEn).slice(0, 10)} →`
+        : `下一热点：${(nextHighlight.artwork.titleZh || nextHighlight.artwork.titleEn).slice(0, 8)} (${nextHighlight.artwork.room}室) →`
+      : null;
+
+    return el("article", { class: "card" }, [
+      media,
+      activeSpot
+        ? el("div", { class: "hotspot-callout" }, [
+            el("strong", { text: `${langMode === "en" ? "Detail" : "看点"} ${this.activeHotspotIdx + 1} · ${spotTitle}：` }),
+            el("span", { style: { whiteSpace: "pre-line" }, text: spotNote }),
+          ])
+        : null,
+      el("h2", { class: "serif-title art-header-title", text: primaryTitle }),
+      secondaryTitle ? el("div", { class: "art-header-subtitle", text: secondaryTitle }) : null,
+      el("div", {
+        class: "art-header-meta",
+        text:
+          langMode === "en"
+            ? `${art.artistEn || art.artist || "Unknown"} · ${art.date || ""} · ${art.periodEn || art.period || ""}`
+            : `${art.artistZh || art.artist || "佚名"} · ${art.date || ""} · ${art.period || ""}`,
+      }),
+      art.pronunciationHint
+        ? el("div", { class: "art-pronunciation", text: `${art.pronunciationHint} · ${art.id}` })
+        : null,
+      // Consolidated 3-button action bar (Listen + Visited + Next Highlight Artwork!)
+      el("div", { class: "art-action-row" }, [
+        el(
+          "button",
+          {
+            class: "pill-btn pill-btn-gold",
+            type: "button",
+            onClick: () => this.ctx.playArtwork(art, "full", audioLang),
+          },
+          [
+            audioLang === "en"
+              ? "🎧 Listen (EN)"
+              : hasOfflineMp3
+              ? "🎧 听语音讲解"
+              : "🎧 听语音 (TTS)",
+          ]
+        ),
+        el(
+          "button",
+          {
+            class: "pill-btn pill-btn-ghost",
+            type: "button",
+            onClick: () => {
+              this.ctx.toggleArtworkVisited(art.id);
+              this.render();
+            },
+          },
+          [isVisited ? "✓ 已看" : "+ 打卡"]
+        ),
+        nextHighlight
+          ? el(
+              "button",
+              {
+                class: "pill-btn pill-btn-next",
+                type: "button",
+                onClick: () => {
+                  this.ctx.markArtworkVisited(art.id);
+                  this.ctx.openArtwork(nextHighlight.artwork);
+                  if (!nextHighlight.sameRoom && nextHighlight.walkingCue) {
+                    showToast(`前往 ${nextHighlight.artwork.room} 室：${nextHighlight.walkingCue}`, 5000);
+                  }
+                },
+              },
+              [nextBtnText]
+            )
+          : null,
+      ]),
+      el("div", { class: "tier-tabs", role: "tablist" }, [
+        this.#tierTab("hook", langMode === "en" ? "30s Hook" : "30s 引入"),
+        this.#tierTab("story", langMode === "en" ? "90s Story" : "90s 深度故事"),
+        this.#tierTab("details", langMode === "en" ? "30s Details" : "30s 视觉寻宝"),
+      ]),
+      langMode !== "en" ? el("p", { class: "story-body", text: storyZh }) : null,
+      langMode !== "zh" && storyEn
+        ? el("p", {
+            class: langMode === "bi" ? "story-body-en" : "story-body",
+            text: storyEn,
+          })
+        : null,
+      qaList.length
+        ? el("div", {}, [
+            el("div", {
+              class: "qa-section-title",
+              text: langMode === "en" ? "Instant Offline Q&A" : "离线秒答追问",
+            }),
+            el(
+              "div",
+              { class: "qa-chips" },
+              qaList.map((qa, idx) => {
+                const isOpen = this.openQaIdx.has(idx);
+                const qText = langMode === "en" ? qa.qEn || qa.q : langMode === "bi" ? `${qa.q} / ${qa.qEn || ""}` : qa.q;
+                const aText = langMode === "en" ? qa.aEn || qa.a : qa.a;
+                return el("div", { class: "qa-chip-card" }, [
+                  el(
+                    "button",
+                    {
+                      class: "qa-chip-btn",
+                      type: "button",
+                      onClick: () => {
+                        if (isOpen) this.openQaIdx.delete(idx);
+                        else this.openQaIdx.add(idx);
+                        this.render();
+                      },
+                    },
+                    [el("span", { text: qText }), el("span", { text: isOpen ? "−" : "+" })]
+                  ),
+                  isOpen
+                    ? el("div", { class: "qa-chip-answer" }, [
+                        el("div", { text: aText }),
+                        langMode === "bi" && qa.aEn
+                          ? el("div", { class: "story-body-en", style: { marginBottom: "6px" }, text: qa.aEn })
+                          : null,
+                        el(
+                          "button",
+                          {
+                            class: "pill-btn pill-btn-sm",
+                            type: "button",
+                            style: { marginTop: "6px" },
+                            onClick: () => this.ctx.audioPlayer.speakText(qText, aText, audioLang),
+                          },
+                          [langMode === "en" ? "🔊 Read aloud" : "🔊 朗读"]
+                        ),
+                      ])
+                    : null,
+                ]);
+              })
+            ),
+          ])
+        : null,
+    ]);
+  }
+
+  #tierTab(id, label) {
+    return el(
+      "button",
+      {
+        class: `tier-tab ${this.activeTier === id ? "active" : ""}`,
+        type: "button",
+        role: "tab",
+        "aria-selected": String(this.activeTier === id),
+        onClick: () => {
+          this.activeTier = id;
+          this.render();
+        },
+      },
+      [label]
+    );
+  }
+
+  #renderCatalogFallbackCard(room, filterQ) {
+    const listHost = el("div", { class: "search-result-list" }, [
+      el("div", { class: "field-hint", text: "正在读取本厅官方 26,813 藏品名录..." }),
+    ]);
+
+    const fillRows = (rows) => {
+      clear(listHost);
+      let items = rows;
+      if (filterQ) {
+        items = rows.filter((it) =>
+          `${it.title} ${it.artist} ${it.id} ${it.ark}`.toLowerCase().includes(filterQ)
+        );
+      }
+      if (this.highlightedCatalogArk) {
+        items = items.slice().sort((a, b) =>
+          a.ark === this.highlightedCatalogArk ? -1 : b.ark === this.highlightedCatalogArk ? 1 : 0
+        );
+      }
+      if (!items.length) {
+        listHost.appendChild(
+          el("div", { class: "field-hint", text: "本厅无匹配藏品，点左上角展厅胶囊可搜全馆或切厅。" })
+        );
+        return;
+      }
+      for (const item of items.slice(0, 35)) {
+        const isHl = this.highlightedCatalogArk && item.ark === this.highlightedCatalogArk;
+        listHost.appendChild(
+          el(
+            "button",
+            {
+              class: `search-result-row ${isHl ? "highlighted" : ""}`,
+              type: "button",
+              onClick: () => {
+                this.ctx.onArtworkFocus({
+                  id: item.id,
+                  ark: item.ark,
+                  room: room.room,
+                  titleZh: item.title,
+                  titleEn: item.title,
+                  titleOfficial: item.title,
+                  artist: item.artist,
+                  date: item.date,
+                });
+                this.openChatSheet();
+                showToast(`已锁定《${item.title.slice(0, 20)}》，可在底部提问或拍照`);
+              },
+            },
+            [
+              el("div", {}, [
+                el("div", { style: { fontWeight: "600", fontSize: "13px" }, text: item.title || item.id }),
+                el("div", {
+                  class: "field-hint",
+                  text: `${item.artist || "佚名"}${item.date ? ` · ${item.date}` : ""} · ${item.id}`,
+                }),
+              ]),
+              el("span", { class: "room-pill-wing", text: "对话 →" }),
+            ]
+          )
+        );
+      }
+    };
+
+    const cached = this.roomCatalogCache.get(room.room);
+    if (cached) {
+      fillRows(cached);
+    } else {
+      this.ctx.catalog.getCatalogEntriesForRoom(room.room, 80).then((rows) => {
+        this.roomCatalogCache.set(room.room, rows);
+        fillRows(rows);
+      });
+    }
+
+    return el("div", { class: "card" }, [
+      el("div", { class: "section-eyebrow", text: "官方在展名录" }),
+      el("h2", {
+        class: "serif-title",
+        style: { margin: "0 0 6px 0", fontSize: "17px" },
+        text: `Salle ${room.room} 藏品清单`,
+      }),
+      el("div", {
+        class: "field-hint",
+        style: { marginBottom: "8px" },
+        text: "点任意展品锁定上下文，直接用底部输入框打字、开 📷 拍画或切 🎙️ Live 聊天。",
+      }),
+      listHost,
+    ]);
+  }
+
+  /* ---------- Slide-Up Unified Conversation & Camera Overlay ---------- */
+
+  renderChatSheet() {
+    if (!this.sheetEl) return;
+    clear(this.sheetEl);
+    this.sheetEl.classList.toggle("is-open", this.chatOpen);
+
+    const art = this.getActiveArtwork();
+    const room = this.ctx.positioning.getRoom();
+    const chatKey = this.getActiveChatKey();
+    const history = this.ctx.getArtworkChat(chatKey);
+    const prefs = this.ctx.getPrefs();
+    const audioLang = prefs.langMode === "en" ? "en" : "zh";
+    const artLabel = art ? art.titleZh || art.titleEn : `Salle ${room?.room || ""}`;
+
+    // Collapsed Peek Handle Bar (Swipe UP or tap to expand!)
+    if (!this.chatOpen) {
+      const peek = el(
+        "button",
+        {
+          class: `chat-peek-bar ${this.liveActive ? "is-live" : ""}`,
+          type: "button",
+          "aria-label": "上滑或点击展开本作品对话记录",
+          onClick: () => this.openChatSheet(),
+        },
+        [
+          el("span", { class: "chat-drag-pill", "aria-hidden": "true" }),
+          el("span", {
+            class: "chat-peek-text",
+            text: this.liveActive
+              ? `🟢 Live 自由对话中 · 《${artLabel}》 · 上滑看字幕`
+              : history.length
+              ? `💬 《${artLabel}》专属对话（${history.length} 条）· 上滑展开`
+              : `▲ 上滑打开《${artLabel}》对话与字幕`,
+          }),
+        ]
+      );
+      this.#attachVerticalSwipe(peek, { onSwipeUp: () => this.openChatSheet() });
+      this.sheetEl.appendChild(peek);
+      return;
+    }
+
+    // Expanded Slide-Up Overlay Header (Swipe DOWN to hide!)
+    const modeTag = this.liveActive
+      ? this.thinkingActive
+        ? "🧠 Live 思考中"
+        : "🟢 Live 自由对话"
+      : prefs.execMode === "local"
+      ? "⚡ 本地离线"
+      : "☁️ Gemini 4";
+
+    const header = el("div", { class: "chat-sheet-header" }, [
+      el("div", { class: "chat-sheet-grab-area" }, [
+        el("span", { class: "chat-drag-pill", "aria-hidden": "true" }),
+        el("div", { class: "chat-sheet-title-row" }, [
+          el("span", { class: "chat-sheet-title", text: `《${artLabel}》` }),
+          el("span", { class: `chat-mode-tag ${this.liveActive ? "is-live" : ""}`, text: modeTag }),
+        ]),
+      ]),
+      el("div", { class: "chat-sheet-controls" }, [
+        this.liveActive
+          ? el(
+              "button",
+              {
+                class: "pill-btn pill-btn-sm",
+                type: "button",
+                onClick: () => {
+                  const nextMuted = !this.ctx.live.micMuted;
+                  this.ctx.live.setMicMuted(nextMuted);
+                  showToast(nextMuted ? "已静音麦克风" : "已恢复收音");
+                },
+              },
+              [this.ctx.live.micMuted ? "🔇 静音" : "🎙️ 收音中"]
+            )
+          : null,
+        history.length
+          ? el(
+              "button",
+              {
+                class: "pill-btn pill-btn-sm",
+                type: "button",
+                onClick: () => {
+                  this.ctx.clearArtworkChat(chatKey);
+                  this.renderChatSheet();
+                },
+              },
+              ["清空"]
+            )
+          : null,
+        el(
+          "button",
+          {
+            class: "pill-btn pill-btn-sm pill-btn-ghost",
+            type: "button",
+            onClick: () => this.closeChatSheet(),
+          },
+          ["▾ 收起"]
+        ),
+      ]),
+    ]);
+    this.#attachVerticalSwipe(header, { onSwipeDown: () => this.closeChatSheet() });
+    this.sheetEl.appendChild(header);
+
+    // Optional Compact Camera Viewfinder (ONLY when user tapped bottom-left 📷!)
+    if (this.cameraOpen) {
+      this.sheetEl.appendChild(this.#renderCompactCameraInSheet(room));
+    }
+
+    // Unified Scrolling Transcript Feed (Text/ASR + Photo + Local Match + Live Voice!)
+    const feed = el("div", { class: "chat-sheet-feed" });
+
+    if (!history.length && !this.liveSubtitle && !this.liveUserText) {
+      feed.appendChild(
+        el("div", {
+          class: "chat-empty-hint",
+          text:
+            prefs.execMode === "local"
+              ? `当前为【本地离线模式】：点左下角 📷 可离线识图跳进画作主界面，或在下方直接输入关键词搜索本作品与全馆 26,813 件藏品。`
+              : `已独立绑定《${artLabel}》档案（主键 ${chatKey}）。直接打字、点 🎤 语音转文字、发图，或点右下角 🎙️ Live 连续自由对话，全部记录会无缝接续在这里。`,
+        })
+      );
+    }
+
+    for (const msg of history) {
+      const bubbleChildren = [
+        el("div", {
+          class: "chat-bubble-meta",
+          text: `${msg.role === "user" ? "你" : msg.source === "local" ? "本地识图/搜索" : msg.source === "live" ? "Gemini 4 Live" : "Gemini 4"} · ${msg.time || ""}${msg.hasImage ? " · 📷 附图" : ""}`,
+        }),
+        el("div", { style: { whiteSpace: "pre-line" }, text: msg.text }),
+      ];
+
+      // Local or API visual recognition match cards (1-tap enter artwork main screen + fallback to API!)
+      if (Array.isArray(msg.visualMatches) && msg.visualMatches.length) {
+        const matchRow = el(
+          "div",
+          { class: "match-chip-list" },
+          msg.visualMatches.map((m) =>
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-gold pill-btn-sm",
+                type: "button",
+                onClick: () => {
+                  const target = this.ctx.catalog.getMasterpieceById(m.id);
+                  if (target) {
+                    this.ctx.openArtwork(target);
+                    this.closeChatSheet();
+                  }
+                },
+              },
+              [`🎯 进入《${m.title}》(${m.room}室 · ${m.confidencePct}%)`]
+            )
+          )
+        );
+        bubbleChildren.push(matchRow);
+
+        if (msg.retryPhotoB64 && msg.source === "local") {
+          bubbleChildren.push(
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-sm pill-btn-ghost",
+                type: "button",
+                style: { marginTop: "6px" },
+                onClick: async () => {
+                  this.ctx.updatePrefs({ execMode: "api", offlineLock: false });
+                  await this.#identifyPhoto(msg.retryPhotoB64, { forceApi: true });
+                },
+              },
+              ["☁️ 没认对？切 API 重新识图"]
+            )
+          );
+        }
+      } else if (msg.matchedArtworkId && msg.matchedArtworkId !== art?.id) {
+        const target = this.ctx.catalog.getMasterpieceById(msg.matchedArtworkId);
+        if (target) {
+          bubbleChildren.push(
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-gold pill-btn-sm",
+                type: "button",
+                style: { marginTop: "6px" },
+                onClick: () => {
+                  this.ctx.openArtwork(target);
+                  this.closeChatSheet();
+                },
+              },
+              [`🎯 进入《${target.titleZh || target.titleEn}》主界面`]
+            )
+          );
+        }
+      }
+
+      if (msg.role === "model" && msg.source !== "live") {
+        bubbleChildren.push(
+          el(
+            "button",
+            {
+              class: "pill-btn pill-btn-sm",
+              type: "button",
+              style: { marginTop: "6px" },
+              onClick: () => this.ctx.audioPlayer.speakText(artLabel, msg.text, audioLang),
+            },
+            ["🔊 朗读"]
+          )
+        );
+      }
+
+      feed.appendChild(
+        el(
+          "div",
+          { class: `chat-bubble ${msg.role === "user" ? "chat-bubble-user" : "chat-bubble-model"}` },
+          bubbleChildren
+        )
+      );
+    }
+
+    // Active Live Streaming Turn (appended live right inside the unified transcript!)
+    if (this.liveUserText) {
+      feed.appendChild(
+        el("div", { class: "chat-bubble chat-bubble-user chat-bubble-streaming" }, [
+          el("div", { class: "chat-bubble-meta", text: "你 · 实时语音识别中" }),
+          el("div", { text: this.liveUserText }),
+        ])
+      );
+    }
+    if (this.thinkingActive || this.liveSubtitle) {
+      feed.appendChild(
+        el("div", { class: "chat-bubble chat-bubble-model chat-bubble-streaming" }, [
+          el("div", {
+            class: "chat-bubble-meta",
+            text: this.thinkingActive ? "🧠 Gemini 4 Live · 思考中..." : "🎙️ Gemini 4 Live · 实时字幕",
+          }),
+          el("div", { text: this.liveSubtitle || "正在组织回答..." }),
+        ])
+      );
+    }
+
+    this.sheetEl.appendChild(feed);
+    window.requestAnimationFrame(() => {
+      feed.scrollTop = feed.scrollHeight;
+    });
+  }
+
+  #renderCompactCameraInSheet(room) {
+    const locked = this.ctx.camera.noPhotoLocked;
+    const camOn = this.ctx.camera.active;
+    const isLocal = this.ctx.getPrefs().execMode === "local";
+
+    return el("div", { class: "sheet-camera-box" }, [
+      el("div", { class: "sheet-camera-viewport" }, [
+        this.videoEl,
+        camOn ? el("div", { class: "inline-camera-reticle", "aria-hidden": "true" }) : null,
+        el("div", { class: "inline-camera-hud" }, [
+          el("span", {
+            class: "lens-status-chip",
+            text: this.ctx.live.isConnected()
+              ? `🟢 1fps 实时传给 Live · Salle ${room?.room || ""}`
+              : camOn
+              ? `📷 ${isLocal ? "本地离线识图" : "API 图解"} · Salle ${room?.room || ""}`
+              : "📷 镜头准备中",
+          }),
+          el("div", { style: { display: "flex", gap: "4px" } }, [
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-sm",
+                type: "button",
+                onClick: () => {
+                  const next = !this.ctx.camera.noPhotoLocked;
+                  this.ctx.camera.setNoPhotoLock(next);
+                  this.ctx.updatePrefs({ noPhotoLock: next });
+                  this.renderChatSheet();
+                },
+              },
+              [locked ? "🔒 禁拍" : "🔓"]
+            ),
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-sm",
+                type: "button",
+                onClick: () => this.closeCameraInline(),
+              },
+              ["✕"]
+            ),
+          ]),
+        ]),
+      ]),
+      el("div", { class: "inline-camera-actions" }, [
+        el(
+          "button",
+          {
+            class: "pill-btn pill-btn-gold pill-btn-sm",
+            type: "button",
+            disabled: !camOn || this.asking,
+            onClick: async () => {
+              const b64 = this.ctx.camera.captureJpegBase64(768, 0.72);
+              if (b64) await this.#identifyPhoto(b64);
+            },
+          },
+          [isLocal ? "🔍 本地拍画识图" : "🔍 API 拍画识图"]
+        ),
+        el(
+          "button",
+          {
+            class: "pill-btn pill-btn-sm",
+            type: "button",
+            disabled: !camOn,
+            onClick: () => {
+              const b64 = this.ctx.camera.captureJpegBase64(768, 0.72);
+              if (!b64) return;
+              if (this.ctx.live.isConnected()) {
+                this.ctx.live.sendVideoFrame(b64);
+                showToast("已将高清画面发送给 Live，直接开口提问即可");
+              } else {
+                this.pendingPhotoB64 = b64;
+                showToast("已附在下方输入框，打字或语音发送即可");
+                this.renderDock();
+              }
+            },
+          },
+          [this.ctx.live.isConnected() ? "📸 给 Live 看这张" : "📎 拍照附到输入框"]
+        ),
+      ]),
+    ]);
+  }
+
+  /* ---------- Persistent Unified Bottom Composer Bar ---------- */
+
+  renderDock() {
+    clear(this.dockEl);
+
+    if (this.pendingPhotoB64) {
+      this.dockEl.appendChild(
+        el("div", { class: "composer-attach-row" }, [
+          el("img", {
+            class: "attach-thumb",
+            src: `data:image/jpeg;base64,${this.pendingPhotoB64}`,
+            alt: "待发送现场照片",
+          }),
+          el("span", {
+            class: "field-hint",
+            style: { margin: "0", flex: "1", color: "#E2C07A" },
+            text:
+              this.ctx.getPrefs().execMode === "local"
+                ? "已选照片：可直接点「识图」离线匹配作品"
+                : "已附带照片：打字或语音发送给 Gemini 4 图解",
+          }),
+          el(
+            "button",
+            {
+              class: "pill-btn pill-btn-gold pill-btn-sm",
+              type: "button",
+              disabled: this.asking,
+              onClick: async () => {
+                const b64 = this.pendingPhotoB64;
+                this.pendingPhotoB64 = "";
+                this.renderDock();
+                await this.#identifyPhoto(b64);
+              },
+            },
+            ["🔍 识图"]
+          ),
+          el(
+            "button",
+            {
+              class: "pill-btn pill-btn-sm",
+              type: "button",
+              onClick: () => {
+                this.pendingPhotoB64 = "";
+                this.renderDock();
+              },
+            },
+            ["✕"]
+          ),
+        ])
+      );
+    }
+
+    const fileInput = el("input", {
+      id: "composer-photo-file",
+      name: "photoFile",
+      type: "file",
+      accept: "image/*",
+      capture: "environment",
+      class: "hidden",
+    });
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      this.#compressImageFile(file).then((b64) => {
+        if (!b64) return;
+        this.pendingPhotoB64 = b64;
+        this.openChatSheet();
+        showToast("照片已就绪：可点「识图」识别作品，或直接提问");
+        this.renderDock();
+      });
+    });
+
+    const isLocal = this.ctx.getPrefs().execMode === "local";
+    const textInput = el("input", {
+      id: "unified-composer-input",
+      name: "artworkQuestion",
+      class: "composer-inner-input",
+      type: "text",
+      value: this.composerDraft,
+      placeholder: this.liveActive
+        ? "Live 对话中，也可随时打字追问..."
+        : isLocal
+        ? "本地离线搜索本画或全馆藏品..."
+        : "问眼前这幅画（可语音转字或拍图）...",
+    });
+    textInput.addEventListener("input", () => {
+      this.composerDraft = textInput.value;
+    });
+    textInput.addEventListener("focus", () => {
+      if (this.ctx.getArtworkChat(this.getActiveChatKey()).length > 0 && !this.chatOpen) {
+        this.openChatSheet();
+      }
+    });
+    textInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing) {
+        ev.preventDefault();
+        this.#submitUnifiedMessage(textInput.value);
+      }
+    });
+
+    const asrBtn = el(
+      "button",
+      {
+        class: `composer-inline-btn ${this.asrListening ? "is-recording" : ""}`,
+        type: "button",
+        "aria-label": "语音输入转文字 (ASR)",
+        onClick: () => this.#toggleAsrDictation(),
+      },
+      [this.asrListening ? "⏹" : "🎤"]
+    );
+
+    const sendBtn = el(
+      "button",
+      {
+        class: "composer-send-btn",
+        type: "button",
+        disabled: this.asking,
+        "aria-label": "发送消息",
+        onClick: () => this.#submitUnifiedMessage(textInput.value),
+      },
+      [this.asking ? "…" : "➤"]
+    );
+
+    const liveBtn = el(
+      "button",
+      {
+        class: `pill-btn pill-btn-sm ${this.liveActive ? "pill-btn-live-on" : "pill-btn-live"}`,
+        type: "button",
+        "aria-label": this.liveActive ? "结束 Live 连续对话" : "开启免提连续 Gemini 4 Live 对话",
+        onClick: () => this.toggleLiveMode(),
+      },
+      [this.liveActive ? "● 结束" : "🎙️ Live"]
+    );
+
+    this.dockEl.appendChild(
+      el("div", { class: "composer-row" }, [
+        fileInput,
+        el(
+          "button",
+          {
+            class: `composer-icon-btn ${this.cameraOpen ? "active" : ""}`,
+            type: "button",
+            "aria-label": "开关摄像头取景与识图",
+            onClick: () => {
+              if (this.cameraOpen) this.closeCameraInline();
+              else this.openCameraInline();
+            },
+          },
+          ["📷"]
+        ),
+        el(
+          "button",
+          {
+            class: "composer-icon-btn",
+            type: "button",
+            "aria-label": "从相册选图或系统拍照",
+            onClick: () => fileInput.click(),
+          },
+          ["🖼️"]
+        ),
+        el("div", { class: "composer-input-pill" }, [textInput, asrBtn, sendBtn]),
+        liveBtn,
+      ])
+    );
+  }
+
+  /* ---------- Unified Message, Photo Recognition & ASR Handlers ---------- */
+
+  async #submitUnifiedMessage(rawText) {
+    const q = String(rawText || "").trim();
+    const photo = this.pendingPhotoB64;
+    if ((!q && !photo) || this.asking) return;
+
+    this.composerDraft = "";
+    this.pendingPhotoB64 = "";
+    this.chatOpen = true;
+    this.renderDock();
+
+    // If Live mode is active, send seamlessly into the live Gemini 4 session!
+    if (this.ctx.live.isConnected()) {
+      this.ctx.live.sendTextQuestion(q, photo);
+      this.renderChatSheet();
+      return;
+    }
+
+    // If user sent only a photo with no text -> trigger artwork recognition directly
+    if (photo && !q) {
+      await this.#identifyPhoto(photo);
+      return;
+    }
+
+    this.asking = true;
+    this.renderDock();
+    const art = this.getActiveArtwork();
+    const res = await this.ctx.handleUnifiedTextOrPhoto(q, photo, art);
+    this.asking = false;
+    if (!res.ok) {
+      showToast(res.error || "处理失败", 3400);
+    }
+    this.renderChatSheet();
+    this.renderDock();
+  }
+
+  async #identifyPhoto(jpegBase64, { forceApi = false } = {}) {
+    if (!jpegBase64 || this.asking) return;
+    this.asking = true;
+    this.chatOpen = true;
+    this.renderChatSheet();
+    this.renderDock();
+
+    const res = await this.ctx.identifyArtworkFromPhoto(jpegBase64, { forceApi });
+    this.asking = false;
+    if (!res.ok) {
+      showToast(res.error || "识图失败", 3500);
+    } else if (res.autoNavigatedArtwork) {
+      showToast(
+        `🎯 已识别并定位到《${res.autoNavigatedArtwork.titleZh || res.autoNavigatedArtwork.titleEn}》`,
+        3000
+      );
+    }
+    this.render();
+  }
+
+  #toggleAsrDictation() {
+    if (this.asrListening && this.asrRec) {
+      try {
+        this.asrRec.stop();
+      } catch (_e) {
+        // Ignore
+      }
+      this.asrListening = false;
+      this.renderDock();
+      return;
+    }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      showToast("当前浏览器不支持语音转文字，可直接打字或开启右侧 Live", 3200);
+      return;
+    }
+    try {
+      const rec = new SR();
+      rec.lang = this.ctx.getPrefs().langMode === "en" ? "en-US" : "zh-CN";
+      rec.interimResults = true;
+      rec.continuous = false;
+      const baseDraft = this.composerDraft ? `${this.composerDraft} ` : "";
+      rec.onresult = (ev) => {
+        let transcript = "";
+        for (let i = 0; i < ev.results.length; i += 1) {
+          transcript += ev.results[i][0]?.transcript || "";
+        }
+        this.composerDraft = (baseDraft + transcript).trim();
+        const inputEl = document.getElementById("unified-composer-input");
+        if (inputEl) inputEl.value = this.composerDraft;
+      };
+      rec.onerror = () => {
+        this.asrListening = false;
+        this.renderDock();
+      };
+      rec.onend = () => {
+        this.asrListening = false;
+        this.renderDock();
+      };
+      this.asrRec = rec;
+      this.asrListening = true;
+      this.renderDock();
+      rec.start();
+    } catch (_err) {
+      this.asrListening = false;
+      showToast("无法启动语音输入，请检查麦克风权限");
+      this.renderDock();
+    }
+  }
+
+  /* ---------- Swipe Up / Swipe Down Gesture Helpers ---------- */
+
+  #bindDockSwipeGesture() {
+    this.#attachVerticalSwipe(this.dockEl, {
+      onSwipeUp: () => {
+        if (!this.chatOpen) this.openChatSheet();
+      },
+      onSwipeDown: () => {
+        if (this.chatOpen) this.closeChatSheet();
+      },
+    });
+  }
+
+  #attachVerticalSwipe(targetEl, { onSwipeUp, onSwipeDown }) {
+    let startY = null;
+    targetEl.addEventListener(
+      "touchstart",
+      (ev) => {
+        if (ev.touches.length === 1) startY = ev.touches[0].clientY;
+      },
+      { passive: true }
+    );
+    targetEl.addEventListener(
+      "touchend",
+      (ev) => {
+        if (startY === null || !ev.changedTouches.length) return;
+        const dy = ev.changedTouches[0].clientY - startY;
+        startY = null;
+        if (dy < -28 && onSwipeUp) onSwipeUp();
+        else if (dy > 36 && onSwipeDown) onSwipeDown();
+      },
+      { passive: true }
+    );
+    // Also support desktop mouse drag on handle
+    let mouseY = null;
+    targetEl.addEventListener("pointerdown", (ev) => {
+      if (ev.pointerType === "touch") return;
+      if (ev.target.closest && ev.target.closest("input, button")) return;
+      mouseY = ev.clientY;
+    });
+    targetEl.addEventListener("pointerup", (ev) => {
+      if (mouseY === null || ev.pointerType === "touch") return;
+      const dy = ev.clientY - mouseY;
+      mouseY = null;
+      if (dy < -28 && onSwipeUp) onSwipeUp();
+      else if (dy > 36 && onSwipeDown) onSwipeDown();
+    });
+  }
+
+  #compressImageFile(file) {
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const maxW = 768;
+          const scale = Math.min(1, maxW / (img.width || maxW));
+          const c = document.createElement("canvas");
+          c.width = Math.max(160, Math.round(img.width * scale));
+          c.height = Math.max(120, Math.round(img.height * scale));
+          c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+          const url = c.toDataURL("image/jpeg", 0.72);
+          resolve(url.split(",")[1] || "");
+        };
+        img.onerror = () => resolve("");
+        img.src = String(reader.result || "");
+      };
+      reader.onerror = () => resolve("");
+      reader.readAsDataURL(file);
+    });
+  }
+}

@@ -1,0 +1,8 @@
+.DS_Store
+__pycache__/
+*.pyc
+.env
+.venv/
+assets/audio/*.raw.mp3
+data/raw_top180.json
+data/catalog.json

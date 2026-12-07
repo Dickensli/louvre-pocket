@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Zero-Dependency Mock Gemini 4 Live + Hydrogen Snap + Gemini 3.8 TTS + Fault-Injection Server (v2).
+
+100% Python standard library (asyncio + RFC6455 WebSocket) — zero pip/npm installs required.
+Tests the entire v2 Louvre Pocket PWA end-to-end in a real browser without an API key:
+  - Gemini 4 Live WS lifecycle: setupComplete, thinkingConfig, sessionResumptionUpdate,
+    mid-session BidiGenerateContentContextUpdate (contextUpdate.systemInstruction),
+    realtimeInput.text, interactionStatus ("IN_PROGRESS" -> "IDLE"), streaming outputTranscription,
+    and 24kHz PCM audio output
+  - Gemini 4 Hydrogen multi-turn typing + photo Q&A (/api/snap with matchedArtworkId)
+  - Gemini 3.8 Flash TTS synthesis (/api/tts returning valid 24kHz WAV audio)
+  - Live fault injection via POST /api/sim/fault (normal | slow | captive | goaway | drop | reset)
+
+Usage:
+  python3 scripts/mock_bff_server.py
+  Open http://127.0.0.1:8790/?sim=1
+"""
+import asyncio
+import base64
+import hashlib
+import json
+import math
+import mimetypes
+import os
+import struct
+import time
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HOST = os.environ.get("MOCK_HOST", "127.0.0.1")
+PORT = int(os.environ.get("MOCK_PORT", "8790"))
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+STATE = {
+    "healthMode": "normal",  # normal | slow | captive
+    "sessionCount": 0,
+    "resumedSessions": 0,
+    "contextUpdates": 0,
+    "videoFrames": 0,
+    "audioChunks": 0,
+    "textQuestions": 0,
+    "snapCalls": 0,
+    "ttsCalls": 0,
+    "lastModel": "",
+    "lastThinkingLevel": "",
+    "lastRoomContext": "",
+    "lastHandle": "",
+    "activeWsWriters": set(),
+}
+
+
+def synth_pcm24k_bytes(duration_s: float = 0.35, freq: float = 528.0) -> bytes:
+    """Synthesizes a soft warm museum-bell 24kHz Int16 PCM clip."""
+    sr = 24000
+    n = int(sr * duration_s)
+    buf = bytearray(n * 2)
+    for i in range(n):
+        t = i / sr
+        env = math.exp(-t * 6.5) * min(1.0, t * 40.0)
+        val = int(
+            4200
+            * env
+            * (0.7 * math.sin(2 * math.pi * freq * t) + 0.3 * math.sin(2 * math.pi * freq * 1.5 * t))
+        )
+        struct.pack_into("<h", buf, i * 2, max(-32768, min(32767, val)))
+    return bytes(buf)
+
+
+def synth_pcm24k_chime(duration_s: float = 0.28, freq: float = 528.0) -> str:
+    return base64.b64encode(synth_pcm24k_bytes(duration_s, freq)).decode("ascii")
+
+
+def synth_wav24k(duration_s: float = 0.55, freq: float = 440.0) -> bytes:
+    pcm = synth_pcm24k_bytes(duration_s, freq)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(pcm),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        24000,
+        48000,
+        2,
+        16,
+        b"data",
+        len(pcm),
+    )
+    return header + pcm
+
+
+def ws_encode_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+    header = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    return bytes(header) + payload
+
+
+async def ws_send_json(writer: asyncio.StreamWriter, obj: dict):
+    data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    writer.write(ws_encode_frame(data, opcode=0x1))
+    await writer.drain()
+
+
+async def ws_read_frame(reader: asyncio.StreamReader):
+    """Reads a single RFC6455 client-to-server WebSocket frame."""
+    try:
+        b1, b2 = await reader.readexactly(2)
+    except asyncio.IncompleteReadError:
+        return None, None
+    opcode = b1 & 0x0F
+    masked = (b2 & 0x80) != 0
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    mask = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
+    raw = await reader.readexactly(length) if length else b""
+    if masked:
+        raw = bytes(raw[i] ^ mask[i % 4] for i in range(length))
+    return opcode, raw
+
+
+def extract_context_headline(si_text: str) -> str:
+    for line in str(si_text or "").splitlines():
+        if "当前聚焦作品：" in line or "当前展厅：" in line:
+            return line[:72]
+    lines = [ln.strip() for ln in str(si_text or "").splitlines() if ln.strip()]
+    return lines[-1][:72] if lines else ""
+
+
+def build_curator_reply(prompt: str, has_image: bool, room_ctx: str, thinking_level: str = "LOW") -> str:
+    ctx_note = f"（SI 上下文：{room_ctx[:56]}）" if room_ctx else ""
+    img_note = f"已结合画面（累计 {STATE['videoFrames']} 帧）与思考模式 {thinking_level or 'MINIMAL'}：" if has_image else ""
+    q = (prompt or "").strip()
+    if "705" in q or "阿波罗" in q or "珠宝" in q:
+        return f"{img_note}2026 年实况提醒：705 室阿波罗长廊已撤除王室珠宝展柜，现在最值得抬头看路易十四镀金灰泥拱顶与德拉克洛瓦的《阿波罗斩杀巨蟒》。{ctx_note}"
+    if "蒙娜丽莎" in q or "711" in q or "微笑" in q or "Mona Lisa" in q or "711" in room_ctx:
+        return f"{img_note}你正对着 711 室焦点《蒙娜丽莎》！凑近看嘴角与眼角的明暗过渡——达·芬奇用几十层半透明薄釉做出「渐隐法」(Sfumato)，余光扫过时微笑会更明显；转身 180 度就是委罗内塞巨画《迦拿的婚礼》。{ctx_note}"
+    if "维米尔" in q or "837" in q or "花边" in q:
+        return f"{img_note}837 室《织花边的女工》只有杂志大小，留意前景散落的红白丝线被画成柔焦，那是维米尔借鉴 17 世纪光学暗箱营造的景深。{ctx_note}"
+    return f"{img_note}收到问题「{q[:40] or '识别当前展品'}」[Mock Gemini 4 模拟回复]：建议先看画面前景光影对比与人物视线引导，已验证双语 SI 与 24kHz 音频通道正常。{ctx_note}"
+
+
+async def stream_live_reply(writer: asyncio.StreamWriter, handle: str, text: str, thinking_level: str):
+    STATE["textQuestions"] += 1
+    reply = build_curator_reply(text, STATE["videoFrames"] > 0, STATE["lastRoomContext"], thinking_level)
+    await ws_send_json(writer, {"sessionResumptionUpdate": {"newHandle": handle, "resumable": False}})
+
+    # Simulate Gemini 4 Live background thinking status when thinkingLevel != MINIMAL
+    if thinking_level in ("LOW", "MEDIUM", "HIGH"):
+        await ws_send_json(writer, {"serverContent": {"interactionStatus": "IN_PROGRESS"}})
+        await asyncio.sleep(0.14)
+
+    chunks = [reply[i : i + 20] for i in range(0, len(reply), 20)]
+    for idx, ch in enumerate(chunks):
+        await ws_send_json(
+            writer,
+            {
+                "serverContent": {
+                    "outputTranscription": {"text": ch},
+                    "modelTurn": {
+                        "parts": (
+                            [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": synth_pcm24k_chime()}}]
+                            if idx == 0
+                            else []
+                        )
+                    },
+                }
+            },
+        )
+        await asyncio.sleep(0.03)
+
+    await ws_send_json(writer, {"sessionResumptionUpdate": {"newHandle": handle, "resumable": True}})
+    await ws_send_json(
+        writer,
+        {"serverContent": {"turnComplete": True, "interactionStatus": "IDLE"}},
+    )
+
+
+async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, headers: dict):
+    key = headers.get("sec-websocket-key", "")
+    accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode()).digest()).decode()
+    raw_protos = headers.get("sec-websocket-protocol", "")
+    proto_line = "Sec-WebSocket-Protocol: louvre-bff.v1\r\n" if "louvre-bff.v1" in raw_protos else ""
+
+    handshake = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n"
+        f"{proto_line}\r\n"
+    )
+    writer.write(handshake.encode("ascii"))
+    await writer.drain()
+
+    STATE["sessionCount"] += 1
+    STATE["activeWsWriters"].add(writer)
+    session_id = STATE["sessionCount"]
+    handle = f"mock-g4-handle-s{session_id}-{int(time.time()) % 10000}"
+    session_thinking = "MINIMAL"
+
+    try:
+        while True:
+            opcode, raw = await ws_read_frame(reader)
+            if opcode is None or opcode == 0x8:
+                break
+            if opcode == 0x9:
+                writer.write(ws_encode_frame(raw, opcode=0xA))
+                await writer.drain()
+                continue
+            if opcode not in (0x1, 0x2):
+                continue
+
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except Exception:
+                continue
+
+            if "setup" in msg:
+                setup = msg["setup"]
+                STATE["lastModel"] = str(setup.get("model") or "")
+                gen_cfg = setup.get("generationConfig") or {}
+                session_thinking = str((gen_cfg.get("thinkingConfig") or {}).get("thinkingLevel") or "MINIMAL")
+                STATE["lastThinkingLevel"] = session_thinking
+                prev_handle = (setup.get("sessionResumption") or {}).get("handle")
+                if prev_handle:
+                    STATE["resumedSessions"] += 1
+                sys_parts = (setup.get("systemInstruction") or {}).get("parts") or [{}]
+                STATE["lastRoomContext"] = extract_context_headline(sys_parts[0].get("text", ""))
+                STATE["lastHandle"] = handle
+                await ws_send_json(writer, {"setupComplete": {}})
+                await ws_send_json(
+                    writer,
+                    {"sessionResumptionUpdate": {"newHandle": handle, "resumable": True}},
+                )
+                continue
+
+            if "contextUpdate" in msg:
+                cu = msg["contextUpdate"] or {}
+                sys_parts = (cu.get("systemInstruction") or {}).get("parts") or [{}]
+                STATE["contextUpdates"] += 1
+                STATE["lastRoomContext"] = extract_context_headline(sys_parts[0].get("text", ""))
+                continue
+
+            if "realtimeInput" in msg:
+                ri = msg["realtimeInput"] or {}
+                if "video" in ri:
+                    STATE["videoFrames"] += 1
+                if "audio" in ri:
+                    STATE["audioChunks"] += 1
+                if ri.get("text"):
+                    await stream_live_reply(writer, handle, str(ri["text"]), session_thinking)
+                continue
+
+            if "clientContent" in msg:
+                cc = msg["clientContent"] or {}
+                turns = cc.get("turns") or []
+                text = ""
+                if turns and turns[0].get("parts"):
+                    text = str(turns[0]["parts"][0].get("text") or "")
+                if not cc.get("turnComplete", False):
+                    STATE["lastRoomContext"] = text[:72]
+                    continue
+                await stream_live_reply(writer, handle, text, session_thinking)
+    finally:
+        STATE["activeWsWriters"].discard(writer)
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def send_http(
+    writer: asyncio.StreamWriter,
+    status: int,
+    content_type: str,
+    body: bytes,
+    extra_headers: dict | None = None,
+):
+    reason = {200: "OK", 204: "No Content", 400: "Bad Request", 404: "Not Found"}.get(status, "OK")
+    hdrs = {
+        "Content-Type": content_type,
+        "Content-Length": str(len(body)),
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": f"http://{HOST}:{PORT}",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    }
+    if extra_headers:
+        hdrs.update(extra_headers)
+    head = (
+        f"HTTP/1.1 {status} {reason}\r\n"
+        + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+        + "\r\n"
+    )
+    writer.write(head.encode("ascii") + body)
+    await writer.drain()
+
+
+async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    try:
+        req_line = await reader.readline()
+        if not req_line:
+            writer.close()
+            return
+        parts = req_line.decode("latin1").strip().split()
+        if len(parts) < 2:
+            writer.close()
+            return
+        method, raw_path = parts[0], parts[1]
+        parsed = urllib.parse.urlsplit(raw_path)
+        path = parsed.path
+
+        headers = {}
+        while True:
+            line = await reader.readline()
+            if not line or line in (b"\r\n", b"\n"):
+                break
+            if b":" in line:
+                k, v = line.decode("latin1").split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        if path == "/ws/live" and headers.get("upgrade", "").lower() == "websocket":
+            await handle_ws(reader, writer, headers)
+            return
+
+        content_len = int(headers.get("content-length", "0") or "0")
+        body = await reader.readexactly(content_len) if content_len > 0 else b""
+
+        if method == "OPTIONS":
+            await send_http(writer, 204, "text/plain", b"")
+            return
+
+        if path == "/api/health":
+            mode = STATE["healthMode"]
+            if mode == "captive":
+                html = b"<!doctype html><html><body><h1>Louvre_Wifi_Gratuit - Captive Portal Login</h1></body></html>"
+                await send_http(writer, 200, "text/html; charset=utf-8", html)
+                return
+            if mode == "slow":
+                await asyncio.sleep(2.7)
+            payload = {
+                "ok": True,
+                "mode": "mock-gemini4-bff",
+                "healthMode": mode,
+                "liveReady": mode != "slow",
+                "stats": {
+                    "sessionCount": STATE["sessionCount"],
+                    "resumedSessions": STATE["resumedSessions"],
+                    "contextUpdates": STATE["contextUpdates"],
+                    "activeWs": len(STATE["activeWsWriters"]),
+                    "videoFrames": STATE["videoFrames"],
+                    "audioChunks": STATE["audioChunks"],
+                    "textQuestions": STATE["textQuestions"],
+                    "snapCalls": STATE["snapCalls"],
+                    "ttsCalls": STATE["ttsCalls"],
+                    "lastModel": STATE["lastModel"],
+                    "lastThinkingLevel": STATE["lastThinkingLevel"],
+                    "lastHandle": STATE["lastHandle"],
+                },
+            }
+            await send_http(writer, 200, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
+            return
+
+        if path == "/api/sim/fault" and method == "POST":
+            req_data = json.loads(body.decode("utf-8") or "{}")
+            action = str(req_data.get("action") or "normal")
+            if action in ("normal", "slow", "captive"):
+                STATE["healthMode"] = action
+            elif action == "goaway":
+                for w in list(STATE["activeWsWriters"]):
+                    try:
+                        await ws_send_json(w, {"goAway": {"timeLeft": "5s"}})
+                    except Exception:
+                        pass
+            elif action == "drop":
+                for w in list(STATE["activeWsWriters"]):
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+            elif action == "reset":
+                STATE["healthMode"] = "normal"
+                STATE["videoFrames"] = 0
+                STATE["audioChunks"] = 0
+                STATE["textQuestions"] = 0
+                STATE["snapCalls"] = 0
+                STATE["ttsCalls"] = 0
+                STATE["resumedSessions"] = 0
+                STATE["contextUpdates"] = 0
+            await send_http(
+                writer,
+                200,
+                "application/json; charset=utf-8",
+                json.dumps({"ok": True, "action": action, "healthMode": STATE["healthMode"]}).encode("utf-8"),
+            )
+            return
+
+        if path == "/api/snap" and method == "POST":
+            STATE["snapCalls"] += 1
+            if STATE["healthMode"] == "captive":
+                await send_http(writer, 200, "text/html; charset=utf-8", b"<html><body>Louvre Wi-Fi Portal</body></html>")
+                return
+            req_data = json.loads(body.decode("utf-8") or "{}")
+            prompt = str(req_data.get("prompt") or "")
+            img_b64 = str(req_data.get("imageBase64") or "")
+            hist_len = len(req_data.get("history") or [])
+            kb = round(len(img_b64) * 3 / 4 / 1024, 1) if img_b64 else 0
+            room_ctx = extract_context_headline(req_data.get("systemInstruction") or f"Room {req_data.get('room', '')}")
+            ans = build_curator_reply(prompt, bool(img_b64), room_ctx, "HYDROGEN")
+            if img_b64:
+                ans = f"[Gemini 4 Hydrogen 图解 · 收到 {kb} KB JPEG · 历史 {hist_len} 轮] " + ans
+            else:
+                ans = f"[Gemini 4 Hydrogen 问答 · 历史 {hist_len} 轮] " + ans
+            matched_id = ""
+            if str(req_data.get("room") or "") == "711" and ("蒙娜丽莎" in ans or img_b64):
+                matched_id = "cl010062370"
+            await send_http(
+                writer,
+                200,
+                "application/json; charset=utf-8",
+                json.dumps({"ok": True, "answer": ans, "matchedArtworkId": matched_id}, ensure_ascii=False).encode("utf-8"),
+            )
+            return
+
+        if path == "/api/tts" and method == "POST":
+            STATE["ttsCalls"] += 1
+            if STATE["healthMode"] == "captive":
+                await send_http(writer, 200, "text/html; charset=utf-8", b"<html><body>Louvre Wi-Fi Portal</body></html>")
+                return
+            wav = synth_wav24k(duration_s=0.55, freq=493.88)
+            await send_http(writer, 200, "audio/wav", wav)
+            return
+
+        if path == "/api/voices" and method == "POST":
+            payload = {
+                "id": "voice_mock_replicated_demo",
+                "type": "replicated",
+                "display_name": "Mock Replicated Voice",
+                "expire_time": "2027-12-06T00:00:00Z",
+            }
+            await send_http(
+                writer,
+                200,
+                "application/json; charset=utf-8",
+                json.dumps(payload).encode("utf-8"),
+            )
+            return
+
+        # Serve static PWA files safely inside ROOT
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        target = (ROOT / rel).resolve()
+        if not str(target).startswith(str(ROOT.resolve())) or not target.is_file():
+            await send_http(writer, 404, "text/plain", b"Not Found")
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        if target.suffix == ".webmanifest":
+            mime = "application/manifest+json"
+        elif target.suffix == ".js":
+            mime = "application/javascript; charset=utf-8"
+        elif target.suffix == ".svg":
+            mime = "image/svg+xml"
+        elif target.suffix == ".mp3":
+            mime = "audio/mpeg"
+        await send_http(writer, 200, mime or "application/octet-stream", target.read_bytes())
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def main():
+    server = await asyncio.start_server(handle_client, HOST, PORT)
+    print(f"Louvre Pocket Mock Gemini 4 Live + TTS + Fault Server ready at http://{HOST}:{PORT}/?sim=1")
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

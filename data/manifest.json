@@ -1,0 +1,23 @@
+{
+  "version": "2026.12.16-v3",
+  "generatedAt": "2026-12-07",
+  "source": "collections.louvre.fr (Etalab 2.0) + Wikimedia Commons (PD-Art)",
+  "roomCount": 391,
+  "catalogCount": 26912,
+  "uniqueArkCount": 26813,
+  "masterpieceCount": 180,
+  "closedRoomCount": 8,
+  "advisoryRooms": [
+    "705",
+    "700"
+  ],
+  "sha256": {
+    "rooms": "c40c9960e47ddf96",
+    "catalog": "970c26962f81a461",
+    "masterpieces": "ce02f6d65c31243c",
+    "visualFingerprints": "f55871a3ae03c4f8"
+  },
+  "bilingual": true,
+  "audioCoreCount": 40,
+  "visualFingerprintCount": 180
+}
