@@ -45,6 +45,8 @@ export class WalkStageView {
     this.asrListening = false;
     this.asrRec = null;
     this.voiceNoteSession = null;
+    this.voiceNoteRun = 0;
+    this.voiceNoteBusy = false;
     this.voiceNoteTranscribing = false;
     this.voiceNoteStatus = "";
     this.voiceNoteLevel = 0;
@@ -201,6 +203,8 @@ export class WalkStageView {
     const rec = this.asrRec;
     this.asrRec = null;
     this.asrListening = false;
+    this.voiceNoteRun += 1;
+    this.voiceNoteBusy = false;
     if (this.voiceNoteTimer) {
       window.clearInterval(this.voiceNoteTimer);
       this.voiceNoteTimer = null;
@@ -368,11 +372,11 @@ export class WalkStageView {
     }
     this.liveStatusText = micOk
       ? this.ctx.getPrefs().langMode === "en"
-        ? "Hands-free Live is ON — just speak, type, or snap a photo anytime."
-        : "Gemini 4 Live 自由对话已开启——直接开口说话即可，也能随时打字或开左下角 📷 给我看画。"
+        ? "Live is on — just speak, type, or open 📷."
+        : "Live 已开启：直接说话，也可打字或开 📷。"
       : skipMic
       ? "Gemini 4 Live 已连线（模拟模式 · 支持文字与 1fps 视频流）。"
-      : "Live 已连线（麦克风未授权，可直接打字或开 📷 互动）。";
+      : "Live 已连线，但麦克风没打开：可打字或开 📷。";
     this.renderChatSheet();
     this.renderDock();
     return true;
@@ -1141,8 +1145,8 @@ export class WalkStageView {
     // Expanded Slide-Up Overlay Header (Swipe DOWN to hide!)
     const modeTag = this.liveActive
       ? this.thinkingActive
-        ? "🧠 Live 思考中"
-        : "🟢 Live 自由对话"
+        ? "🧠 思考中"
+        : "🟢 Live"
       : prefs.execMode === "local"
       ? "⚡ 本地离线"
       : "☁️ Gemini 4";
@@ -1156,10 +1160,11 @@ export class WalkStageView {
         ]),
       ]),
       el("div", { class: "chat-sheet-controls" }, [
-        this.liveActive
+        this.liveActive && this.ctx.live.micOpen
           ? el(
               "button",
               {
+                id: "live-mic-toggle",
                 class: "pill-btn pill-btn-sm",
                 type: "button",
                 onClick: () => {
@@ -1168,7 +1173,7 @@ export class WalkStageView {
                   showToast(nextMuted ? "已静音麦克风" : "已恢复收音");
                 },
               },
-              [this.ctx.live.micMuted ? "🔇 静音" : "🎙️ 收音中"]
+              [this.ctx.live.micMuted ? "🔇 已静音" : "🎙️ 收音中"]
             )
           : null,
         history.length
@@ -1204,16 +1209,14 @@ export class WalkStageView {
       this.sheetEl.appendChild(this.#renderCompactCameraInSheet(room));
     }
 
+    const liveStatus = this.liveActive ? (this.thinkingActive ? "🧠 思考中…" : this.liveStatusText) : "";
+    if (liveStatus) {
+      this.sheetEl.appendChild(el("div", { class: "chat-live-status", text: liveStatus }));
+    }
+
     // Unified Scrolling Transcript Feed (Text/ASR + Photo + Local Match + Live Voice!)
     const feed = el("div", { class: "chat-sheet-feed" });
     this.feedEl = feed;
-
-    if (this.liveActive && this.liveStatusText) {
-      feed.appendChild(el("div", { class: "chat-live-status", text: this.liveStatusText }));
-    }
-    if (this.liveActive && this.thinkingActive) {
-      feed.appendChild(el("div", { class: "chat-live-status", text: "🧠 思考中…" }));
-    }
 
     if (!history.length && !this.liveActive) {
       feed.appendChild(
@@ -1232,13 +1235,15 @@ export class WalkStageView {
     }
 
     this.sheetEl.appendChild(feed);
-    window.requestAnimationFrame(() => {
-      if (stickToBottom || wasNearBottom || !hadFeed || keyChanged) {
-        feed.scrollTop = feed.scrollHeight;
-      } else {
-        feed.scrollTop = prevScrollTop;
-      }
-    });
+    const pinBottom = stickToBottom || wasNearBottom || !hadFeed || keyChanged;
+    const applyScroll = () => {
+      if (this.feedEl !== feed) return;
+      feed.scrollTop = pinBottom ? feed.scrollHeight : prevScrollTop;
+    };
+    // Apply right away so a second render in the same tick reads the real position,
+    // then once more after layout settles.
+    applyScroll();
+    window.requestAnimationFrame(applyScroll);
   }
 
   #buildBubble(msg, chatKey) {
@@ -1491,7 +1496,8 @@ export class WalkStageView {
               const b64 = this.ctx.camera.captureJpegBase64(768, 0.72);
               if (!b64) return;
               if (this.ctx.live.isConnected()) {
-                await this.ctx.sendLiveMessage({ text: "", photoB64: b64 });
+                const ok = await this.ctx.sendLiveMessage({ text: "", photoB64: b64 });
+                if (!ok) showToast("Live 连接不稳定，这张没发出去，请再试一次。");
               } else {
                 this.attachPhoto(b64);
               }
@@ -1703,14 +1709,14 @@ export class WalkStageView {
 
     this.cameraBtnEl.classList.toggle("active", this.cameraOpen);
     this.inputEl.placeholder = this.liveActive
-      ? "Live 对话中，也可随时打字追问..."
+      ? "Live 中，也可打字…"
       : isLocal
-      ? "本地离线搜索本画或全馆藏品..."
-      : "问眼前这幅画（可语音转字或拍图）...";
+      ? "离线搜索展品…"
+      : "问问眼前这件作品…";
 
     this.asrBtnEl.classList.toggle("hidden", this.liveActive);
     this.asrBtnEl.classList.toggle("is-recording", this.asrListening);
-    this.asrBtnEl.disabled = this.voiceNoteTranscribing;
+    this.asrBtnEl.disabled = this.voiceNoteTranscribing || (this.voiceNoteBusy && !this.voiceNoteSession);
     this.asrBtnEl.textContent = this.asrListening ? "⏹" : "🎤";
 
     const showVoiceStatus = Boolean(this.voiceNoteStatus) && !this.liveActive;
@@ -1748,7 +1754,17 @@ export class WalkStageView {
 
     // If Live mode is active, send seamlessly into the live Gemini 4 session!
     if (this.ctx.live.isConnected()) {
-      await this.ctx.sendLiveMessage({ text: q, photoB64: photo });
+      const sent = await this.ctx.sendLiveMessage({ text: q, photoB64: photo });
+      if (!sent) {
+        // Nothing went out (Live dropped in between): give the draft back.
+        if (q && this.inputEl && !this.inputEl.value) {
+          this.inputEl.value = q;
+          this.composerDraft = q;
+        }
+        if (photo && !this.pendingPhotoB64) this.pendingPhotoB64 = photo;
+        this.renderDock();
+        showToast("Live 连接不稳定，这条没发出去，请再发一次。");
+      }
       return;
     }
 
@@ -1815,23 +1831,30 @@ export class WalkStageView {
       this.voiceNoteSession.stop();
       return;
     }
-    if (this.voiceNoteTranscribing || this.liveActive) return;
+    if (this.voiceNoteBusy || this.voiceNoteTranscribing || this.liveActive) return;
 
+    // The tap that starts a recording owns the voice-note UI until it finishes or is superseded
+    // (#stopAsrIfActive bumps voiceNoteRun). A superseded run must not touch shared state.
+    const myRun = ++this.voiceNoteRun;
     const myEpoch = this.askEpoch;
+    const stillMine = () =>
+      myRun === this.voiceNoteRun && myEpoch === this.askEpoch && !this.liveActive;
+    this.voiceNoteBusy = true;
+    this.voiceNoteStatus = "正在打开麦克风…";
+    this.voiceNoteLevel = 0;
+    this.renderDock();
+
     let acquired = false;
+    let timer = null;
     try {
-      const ok = await this.ctx.mic.acquire();
-      acquired = ok;
-      if (myEpoch !== this.askEpoch || this.liveActive) {
-        return;
-      }
-      if (!ok) {
+      acquired = await this.ctx.mic.acquire();
+      if (!stillMine()) return;
+      if (!acquired) {
         showToast("无法启动麦克风，请检查浏览器权限");
         return;
       }
 
       this.voiceNoteStartedAt = Date.now();
-      this.voiceNoteLevel = 0;
       this.voiceNoteStatus = "🎙️ 录音中 0.0s… 点 ⏹ 结束";
       this.asrListening = true;
       const session = this.ctx.mic.startUtterance({
@@ -1847,36 +1870,23 @@ export class WalkStageView {
         },
       });
       this.voiceNoteSession = session;
-      this.voiceNoteTimer = window.setInterval(() => {
+      timer = window.setInterval(() => {
         if (this.voiceNoteSession !== session) return;
         const sec = ((Date.now() - this.voiceNoteStartedAt) / 1000).toFixed(1);
         this.voiceNoteStatus = `🎙️ 录音中 ${sec}s… 点 ⏹ 结束`;
-        if (this.voiceLabelEl) {
-          this.voiceLabelEl.textContent = this.voiceNoteStatus;
-        }
+        if (this.voiceLabelEl) this.voiceLabelEl.textContent = this.voiceNoteStatus;
       }, 200);
+      this.voiceNoteTimer = timer;
       this.renderDock();
 
       const rec = await session.done;
-      if (this.voiceNoteTimer) {
-        window.clearInterval(this.voiceNoteTimer);
-        this.voiceNoteTimer = null;
-      }
-      if (this.voiceNoteSession === session) {
-        this.voiceNoteSession = null;
-      }
+      window.clearInterval(timer);
+      if (!stillMine()) return;
+      this.voiceNoteSession = null;
       this.asrListening = false;
 
-      if (myEpoch !== this.askEpoch || this.liveActive) {
-        return;
-      }
       if (!rec.ok) {
-        this.voiceNoteStatus = "";
-        this.voiceNoteLevel = 0;
-        this.renderDock();
-        if (rec.reason !== "aborted") {
-          showToast("没有听到声音，请再试一次");
-        }
+        if (rec.reason !== "aborted") showToast("没有听到声音，请再试一次");
         return;
       }
 
@@ -1885,13 +1895,8 @@ export class WalkStageView {
       this.voiceNoteLevel = 0.25;
       this.renderDock();
 
-      const res = await transcribePcm16({
-        prefs: this.ctx.getPrefs(),
-        int16: rec.int16,
-      });
-      if (myEpoch !== this.askEpoch || this.liveActive) {
-        return;
-      }
+      const res = await transcribePcm16({ prefs: this.ctx.getPrefs(), int16: rec.int16 });
+      if (!stillMine()) return;
       if (!res.ok || !res.text) {
         showToast(res.error || "语音转写失败，请重试");
         return;
@@ -1904,19 +1909,18 @@ export class WalkStageView {
         this.inputEl.focus();
       }
     } finally {
-      if (this.voiceNoteTimer) {
-        window.clearInterval(this.voiceNoteTimer);
-        this.voiceNoteTimer = null;
+      if (timer) window.clearInterval(timer);
+      if (acquired) this.ctx.mic.release({ keepWarm: true });
+      if (myRun === this.voiceNoteRun) {
+        if (this.voiceNoteTimer === timer) this.voiceNoteTimer = null;
+        this.voiceNoteSession = null;
+        this.voiceNoteBusy = false;
+        this.asrListening = false;
+        this.voiceNoteTranscribing = false;
+        this.voiceNoteStatus = "";
+        this.voiceNoteLevel = 0;
+        this.renderDock();
       }
-      if (acquired) {
-        this.ctx.mic.release({ keepWarm: true });
-      }
-      this.voiceNoteSession = null;
-      this.asrListening = false;
-      this.voiceNoteTranscribing = false;
-      this.voiceNoteStatus = "";
-      this.voiceNoteLevel = 0;
-      this.renderDock();
     }
   }
 

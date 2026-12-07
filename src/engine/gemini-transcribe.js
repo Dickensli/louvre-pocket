@@ -220,9 +220,7 @@ export async function transcribePcm16({ prefs, int16 }) {
         const data = await resp.json().catch(() => ({}));
         const text = extractInteractionsText(data);
         if (text) return { ok: true, text };
-        lastStatus = 200;
-        lastMsg = "empty transcript";
-        break;
+        return { ok: false, code: "EMPTY", error: "没有识别出文字，请再说一遍。" };
       }
       lastStatus = resp.status;
       lastMsg = await readErrorMessage(resp, ct);

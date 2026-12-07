@@ -121,6 +121,9 @@ export function buildSnapRequest({
   });
 
   const userParts = [];
+  if (contents.length && contents[contents.length - 1].role === "user") {
+    userParts.push(...contents.pop().parts);
+  }
   for (const img of photos.slice(0, 3)) {
     userParts.push({ inlineData: { mimeType: "image/jpeg", data: img } });
   }

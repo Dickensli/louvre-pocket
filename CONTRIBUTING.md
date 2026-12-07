@@ -55,7 +55,15 @@ uv run --with edge-tts python3 scripts/generate_audio.py --museum <id> --provide
 ## 4. Validate Before Opening a PR
 
 ```bash
+# Schema, SW precache, static security audit, JS logic unit tests (set CHROME_BIN or MUSEUM_POCKET_SKIP_JS=1 if needed), BFF & mock checks
 uv run --with aiohttp python3 scripts/test_museum_pocket.py
+
+# Zero-key mock browser E2E (?sim=1 and ?e2e=1&mock=1)
+MOCK_PORT=8792 python3 scripts/mock_bff_server.py
+# Open http://127.0.0.1:8792/?e2e=1&mock=1&groups=all (or ?sim=1)
+
+# Optional direct REST + Live WebSocket probe (mock or real API key via --key-file / GEMINI_API_KEY)
+GEMINI_API_KEY=mock-key uv run --with aiohttp python3 scripts/real_api_probe.py --base-url http://127.0.0.1:8792
 ```
 
 ### Licensing Requirements for Contributions

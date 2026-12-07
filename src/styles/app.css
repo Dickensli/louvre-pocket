@@ -338,21 +338,37 @@ button {
 
 .walk-stage::-webkit-scrollbar,
 .modal-sheet::-webkit-scrollbar,
-.sim-drawer::-webkit-scrollbar {
+.sim-drawer::-webkit-scrollbar,
+.chat-sheet-feed::-webkit-scrollbar,
+.modal-body::-webkit-scrollbar,
+.e2e-panel::-webkit-scrollbar {
   width: 5px;
 }
 
 .walk-stage::-webkit-scrollbar-track,
 .modal-sheet::-webkit-scrollbar-track,
-.sim-drawer::-webkit-scrollbar-track {
+.sim-drawer::-webkit-scrollbar-track,
+.chat-sheet-feed::-webkit-scrollbar-track,
+.modal-body::-webkit-scrollbar-track,
+.e2e-panel::-webkit-scrollbar-track {
   background: transparent;
 }
 
 .walk-stage::-webkit-scrollbar-thumb,
 .modal-sheet::-webkit-scrollbar-thumb,
-.sim-drawer::-webkit-scrollbar-thumb {
+.sim-drawer::-webkit-scrollbar-thumb,
+.chat-sheet-feed::-webkit-scrollbar-thumb,
+.modal-body::-webkit-scrollbar-thumb,
+.e2e-panel::-webkit-scrollbar-thumb {
   background: rgba(200, 164, 93, 0.28);
   border-radius: 999px;
+}
+
+.chat-sheet-feed,
+.modal-body,
+.e2e-panel {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(200, 164, 93, 0.28) transparent;
 }
 
 /* Typography & Cards */
@@ -2157,6 +2173,12 @@ button {
 }
 
 .chat-live-status {
+  flex-shrink: 0;
+  margin: 6px 12px 0 12px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   font-size: 11.5px;
   color: #A7F3D0;
   background: rgba(16, 185, 129, 0.1);

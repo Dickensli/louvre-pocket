@@ -860,7 +860,11 @@ class MuseumApp {
   async sendLiveMessage({ text = "", photoB64 = "" } = {}) {
     const q = String(text || "").trim();
     if (!q && !photoB64) return false;
+    if (!this.live.isConnected()) return false;
+    const opMuseumId = this.museum?.id || "";
     const thumb = photoB64 ? await makeJpegThumb(photoB64, 64) : "";
+    // The thumbnail is encoded asynchronously: Live or the museum may have changed meanwhile.
+    if ((this.museum?.id || "") !== opMuseumId || !this.live.isConnected()) return false;
     this.liveTracker.noteUserTyped(q || "📷 请看这张照片", {
       hasImage: Boolean(photoB64),
       thumb,
@@ -1149,17 +1153,22 @@ class MuseumApp {
       status: "pending",
     });
 
-    const res = await askSnapQuestion({
-      prefs: this.prefs,
-      room,
-      artwork: art,
-      roomArtworks: peers,
-      museumConfig: this.museum,
-      history: ctxTurns,
-      historyPhotos,
-      question: userText,
-      jpegBase64: photoB64,
-    });
+    let res;
+    try {
+      res = await askSnapQuestion({
+        prefs: this.prefs,
+        room,
+        artwork: art,
+        roomArtworks: peers,
+        museumConfig: this.museum,
+        history: ctxTurns,
+        historyPhotos,
+        question: userText,
+        jpegBase64: photoB64,
+      });
+    } catch (_err) {
+      res = { ok: false, code: "ERROR", error: "请求出错，请重试。" };
+    }
 
     if ((this.museum?.id || "") !== opMuseumId) {
       return {
@@ -1251,17 +1260,22 @@ class MuseumApp {
       this.currentArtwork;
     const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
 
-    const res = await askSnapQuestion({
-      prefs: this.prefs,
-      room,
-      artwork: art,
-      roomArtworks: peers,
-      museumConfig: this.museum,
-      history: ctxTurns,
-      historyPhotos,
-      question: userMsg.text,
-      jpegBase64: photoB64,
-    });
+    let res;
+    try {
+      res = await askSnapQuestion({
+        prefs: this.prefs,
+        room,
+        artwork: art,
+        roomArtworks: peers,
+        museumConfig: this.museum,
+        history: ctxTurns,
+        historyPhotos,
+        question: userMsg.text,
+        jpegBase64: photoB64,
+      });
+    } catch (_err) {
+      res = { ok: false, code: "ERROR", error: "请求出错，请重试。" };
+    }
 
     if ((this.museum?.id || "") !== opMuseumId) {
       return { ok: false, error: "已切换博物馆，忽略旧回复" };

@@ -87,11 +87,16 @@ export class MicManager extends EventTarget {
     }
 
     if (this.isWarm) {
+      const warmGen = this.gen;
       for (const t of this.stream.getAudioTracks()) {
         t.enabled = true;
       }
       if (this.ctx.state === "suspended") {
         await this.ctx.resume().catch(() => {});
+      }
+      if (warmGen !== this.gen || !this.isWarm) {
+        // hardStop() ran while resuming: start a fresh capture instead.
+        return this.acquire();
       }
       try {
         this.worklet.port.postMessage({ type: "reset" });
@@ -314,6 +319,8 @@ export class MicManager extends EventTarget {
 
     const preRoll = [];
     const captured = [];
+    const heard = [];
+    let heardSamples = 0;
     let totalSamples = 0;
     let speechStarted = false;
     let speechRun = 0;
@@ -345,17 +352,18 @@ export class MicManager extends EventTarget {
     };
 
     const resolveCaptured = (reason) => {
-      if (!speechStarted || totalSamples < UTTERANCE_MIN_MANUAL_SAMPLES) {
-        finish({ ok: false, reason: "nospeech" });
+      if (speechStarted && totalSamples >= UTTERANCE_MIN_MANUAL_SAMPLES) {
+        const int16 = concatInt16(captured);
+        finish({ ok: true, int16, durationMs: Math.round((int16.length / TARGET_SAMPLE_RATE) * 1000), reason });
         return;
       }
-      const int16 = concatInt16(captured);
-      finish({
-        ok: true,
-        int16,
-        durationMs: Math.round((int16.length / TARGET_SAMPLE_RATE) * 1000),
-        reason,
-      });
+      // Quiet speech may never trip the level detector: a manual stop still sends what was heard.
+      if (reason === "manual" && heardSamples >= UTTERANCE_MIN_MANUAL_SAMPLES) {
+        const int16 = concatInt16(heard);
+        finish({ ok: true, int16, durationMs: Math.round((int16.length / TARGET_SAMPLE_RATE) * 1000), reason });
+        return;
+      }
+      finish({ ok: false, reason: "nospeech" });
     };
 
     const abortFn = () => finish({ ok: false, reason: "aborted" });
@@ -384,6 +392,8 @@ export class MicManager extends EventTarget {
       const chunkMs = (int16.length / TARGET_SAMPLE_RATE) * 1000;
 
       if (!speechStarted) {
+        heard.push(int16);
+        heardSamples += int16.length;
         preRoll.push(int16);
         while (preRoll.length > UTTERANCE_PREROLL_CHUNKS) {
           preRoll.shift();
@@ -392,6 +402,8 @@ export class MicManager extends EventTarget {
           speechRun += 1;
           if (speechRun >= UTTERANCE_START_CHUNKS) {
             speechStarted = true;
+            heard.length = 0;
+            heardSamples = 0;
             if (startTimer) {
               window.clearTimeout(startTimer);
               startTimer = null;

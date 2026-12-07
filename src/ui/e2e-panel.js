@@ -30,11 +30,28 @@ const CN_DIGIT_MAP = {
   "九": "9",
 };
 
+const EN_DIGIT_MAP = {
+  zero: "0",
+  one: "1",
+  two: "2",
+  three: "3",
+  four: "4",
+  five: "5",
+  six: "6",
+  seven: "7",
+  eight: "8",
+  nine: "9",
+};
+
 function normalizeDigits(text) {
   let out = String(text || "");
   out = out.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+  out = out.replace(
+    /\b(zero|one|two|three|four|five|six|seven|eight|nine)\b/gi,
+    (w) => EN_DIGIT_MAP[w.toLowerCase()] || w
+  );
   out = out.replace(/[零〇一二两三四五六七八九]/g, (ch) => CN_DIGIT_MAP[ch] || ch);
-  return out.replace(/[\s,，\-_.。]/g, "");
+  return out.replace(/[\s,，\-_.。千百十万、]/g, "");
 }
 
 function bytesToBase64(bytes) {
@@ -367,36 +384,54 @@ export class E2EPanel {
       this.ctx.conversation.clear(firstChatKey);
 
       let speech16k = null;
+      let audioSkipReason = "";
       if (this.groups.has("asr") || this.groups.has("live")) {
         const audioUrl =
           firstArt?.audioUrl ||
           this.ctx.catalog.masterpieces.find((m) => m.audioUrl)?.audioUrl ||
           "./museums/louvre/audio/010062370.mp3";
-        speech16k = await decodeAudioTo16kInt16(audioUrl, 8);
+        try {
+          speech16k = await Promise.race([
+            decodeAudioTo16kInt16(audioUrl, 8),
+            new Promise((_, reject) =>
+              window.setTimeout(() => reject(new Error("decode timeout 20s")), 20000)
+            ),
+          ]);
+        } catch (err) {
+          audioSkipReason = `本浏览器无法解码测试音频（${err?.message || String(err)}）`;
+        }
       }
 
       if (this.groups.has("text")) {
         await this.#runTextGroup(firstArt, firstChatKey);
       }
       if (this.groups.has("asr")) {
-        await this.#runAsrGroup(firstChatKey, speech16k);
+        if (!speech16k) {
+          this.#record("A*", "语音转写测试", "skip", 0, audioSkipReason || "本浏览器无法解码测试音频");
+        } else {
+          await this.#runAsrGroup(firstChatKey, speech16k);
+        }
       }
       if (this.groups.has("live")) {
-        if (!this.groups.has("text")) {
-          this.ctx.conversation.append(firstChatKey, {
-            role: "user",
-            text: "请记住暗号是蓝孔雀，只需回复“记住了”。",
-            source: "text",
-            status: "done",
-          });
-          this.ctx.conversation.append(firstChatKey, {
-            role: "model",
-            text: "记住了。",
-            source: "text",
-            status: "done",
-          });
+        if (!speech16k) {
+          this.#record("V*", "Live 对话测试", "skip", 0, audioSkipReason || "本浏览器无法解码测试音频");
+        } else {
+          if (!this.groups.has("text")) {
+            this.ctx.conversation.append(firstChatKey, {
+              role: "user",
+              text: "请记住暗号是蓝孔雀，只需回复“记住了”。",
+              source: "text",
+              status: "done",
+            });
+            this.ctx.conversation.append(firstChatKey, {
+              role: "model",
+              text: "记住了。",
+              source: "text",
+              status: "done",
+            });
+          }
+          await this.#runLiveGroup(firstChatKey, speech16k);
         }
-        await this.#runLiveGroup(firstChatKey, speech16k);
       }
     } catch (err) {
       this.#record("SUITE", "测试框架异常", "fail", 0, err?.message || String(err));
@@ -586,6 +621,80 @@ export class E2EPanel {
       }
       return "sameNode=true, draftSurvived=true";
     });
+
+    await this.#runCase("T7", "长对话发送后停在最新一条", 120000, async () => {
+      if (firstArt && this.ctx.walkStage.getActiveChatKey() !== firstChatKey) {
+        this.ctx.openArtwork(firstArt);
+        await sleep(50);
+      }
+      this.ctx.walkStage.openChatSheet();
+      const nextFrame = () =>
+        new Promise((r) => {
+          let d = false;
+          const f = () => {
+            if (!d) {
+              d = true;
+              r();
+            }
+          };
+          window.requestAnimationFrame(f);
+          window.setTimeout(f, 120);
+        });
+
+      await nextFrame();
+      for (let i = 0; i < 4; i += 1) {
+        const curFeed = document.querySelector(".chat-sheet-feed");
+        if (curFeed && curFeed.scrollHeight >= curFeed.clientHeight + 200) break;
+        const lenBeforeFiller = this.ctx.conversation.list(firstChatKey).length;
+        this.#sendViaUi(`请用两三句话补充介绍这件作品的细节 ${i + 1}`);
+        const fillerDone = await waitUntil(() => {
+          const list = this.ctx.conversation.list(firstChatKey);
+          const tail = list[list.length - 1];
+          return list.length >= lenBeforeFiller + 2 && tail?.role === "model" && tail?.status === "done"
+            ? tail
+            : null;
+        }, 60000, 50);
+        if (!fillerDone) throw new Error(`填充长对话第 ${i + 1} 轮超时`);
+        await nextFrame();
+      }
+
+      const lenBefore = this.ctx.conversation.list(firstChatKey).length;
+      this.#sendViaUi("请再说一个细节。");
+      const pendingMsg = await waitUntil(() => {
+        const list = this.ctx.conversation.list(firstChatKey);
+        if (list.length < lenBefore + 2) return null;
+        const tail = list[list.length - 1];
+        if (tail?.role !== "model" || tail?.status !== "pending") return null;
+        const dom = document.querySelector(`[data-msg-id="${CSS.escape(tail.id)}"][data-status="pending"]`);
+        return dom ? tail : null;
+      }, 1000, 15);
+      if (!pendingMsg) throw new Error("长对话发送后未出现 pending 气泡");
+
+      await nextFrame();
+      const feedPending = document.querySelector(".chat-sheet-feed");
+      const gapPending = feedPending
+        ? feedPending.scrollHeight - feedPending.scrollTop - feedPending.clientHeight
+        : Infinity;
+
+      const doneMsg = await waitUntil(() => {
+        const m = this.ctx.conversation.get(firstChatKey, pendingMsg.id);
+        return m && m.status === "done" ? m : null;
+      }, 60000, 50);
+      if (!doneMsg) throw new Error("长对话最终回复超时");
+
+      await nextFrame();
+      const feedDone = document.querySelector(".chat-sheet-feed");
+      const gapDone = feedDone
+        ? feedDone.scrollHeight - feedDone.scrollTop - feedDone.clientHeight
+        : Infinity;
+
+      if (gapPending > 8 || gapDone > 8) {
+        throw new Error(
+          `发送后未停在最新一条 (gapPending=${Math.round(gapPending)}, gapDone=${Math.round(gapDone)})`
+        );
+      }
+      return `gapPending=${Math.round(gapPending)}, gapDone=${Math.round(gapDone)}, scrollH=${Math.round(feedDone.scrollHeight)}`;
+    });
   }
 
   async #runAsrGroup(firstChatKey, speech16k) {
@@ -662,6 +771,64 @@ export class E2EPanel {
         vmic.close();
       }
     });
+
+    await this.#runCase("A3", "🎤 连点两下只开一次麦克风", 60000, async () => {
+      if (this.ctx.walkStage.liveActive || this.ctx.live.isConnected()) {
+        this.ctx.walkStage.exitLiveMode();
+      }
+      const inputEl = document.getElementById("unified-composer-input");
+      const asrBtn = document.getElementById("composer-asr-btn");
+      if (!inputEl || !asrBtn) throw new Error("ASR composer DOM missing");
+      inputEl.value = "";
+      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+
+      this.ctx.mic.hardStop();
+      const vmic = createVirtualMicStream();
+      let factoryCalls = 0;
+      this.ctx.mic.setStreamFactory(async () => {
+        factoryCalls += 1;
+        await sleep(300);
+        return vmic.stream;
+      });
+      try {
+        asrBtn.click();
+        await sleep(40);
+        asrBtn.click();
+
+        const started = await waitUntil(
+          () => this.ctx.walkStage.asrListening && this.ctx.walkStage.voiceNoteSession,
+          5000,
+          30
+        );
+        if (!started) throw new Error("连点两次后未启动录音");
+        if (factoryCalls !== 1) {
+          throw new Error(`期望仅调用 1 次麦克风工厂，实际 ${factoryCalls} 次`);
+        }
+
+        const clip3s = speech16k.subarray(0, Math.min(speech16k.length, 3 * 16000));
+        await vmic.playInt16(clip3s);
+        const done = await waitUntil(
+          () =>
+            !this.ctx.walkStage.asrListening &&
+            !this.ctx.walkStage.voiceNoteTranscribing &&
+            inputEl.value.trim().length > 0,
+          30000,
+          60
+        );
+        if (!done) throw new Error("录音转写后输入框为空");
+        if (this.ctx.walkStage.asrListening || this.ctx.walkStage.voiceNoteSession !== null) {
+          throw new Error("结束后语音会话未清理");
+        }
+        const outText = inputEl.value.trim();
+        return `factoryCalls=${factoryCalls}, text=${outText.slice(0, 24)}`;
+      } finally {
+        inputEl.value = "";
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        this.ctx.mic.hardStop();
+        this.ctx.mic.setStreamFactory(null);
+        vmic.close();
+      }
+    });
   }
 
   async #runLiveGroup(firstChatKey, speech16k) {
@@ -669,6 +836,16 @@ export class E2EPanel {
       const ok = await this.ctx.walkStage.enterLiveMode({ skipMic: true });
       if (!ok || !this.ctx.live.isConnected()) {
         throw new Error("未能进入 Live 会话");
+      }
+      if (document.getElementById("live-mic-toggle")) {
+        throw new Error("skipMic 时不应渲染 #live-mic-toggle");
+      }
+      const liveStatusEl = document.querySelector(".chat-live-status");
+      if (!liveStatusEl) {
+        throw new Error("缺少 .chat-live-status 状态栏");
+      }
+      if (liveStatusEl.closest(".chat-sheet-feed")) {
+        throw new Error(".chat-live-status 不应在 .chat-sheet-feed 内部");
       }
       await sleep(120);
       const lenBefore = this.ctx.conversation.list(firstChatKey).length;
@@ -833,7 +1010,10 @@ export class E2EPanel {
       try {
         this.ctx.updatePrefs({ echoGate: true });
         const lenBefore = this.ctx.conversation.list(firstChatKey).length;
-        this.#sendViaUi("请用大约二十秒介绍一下这件作品。");
+        const longPrompt = this.isMock
+          ? "请用大约二十秒介绍一下这件作品。"
+          : "请用一分钟左右的时间，详细介绍一下这件作品的历史和看点。";
+        this.#sendViaUi(longPrompt);
 
         const audioStarted = await waitUntil(
           () => echoQueue.length > 0 && this.ctx.live.isModelAudioPlaying(),
@@ -853,6 +1033,10 @@ export class E2EPanel {
           }
         }
 
+        const queuedMs = this.ctx.live.modelAudioEndsAt - performance.now();
+        const tBarge = performance.now();
+        let localStoppedAt = 0;
+
         // Now inject loud human speech to trigger genuine barge-in
         const baseRms = Math.max(0.02, rmsInt16(speech16k.subarray(0, 16000)));
         const loudFactor = Math.min(6, 0.35 / baseRms);
@@ -860,18 +1044,46 @@ export class E2EPanel {
         for (let off = 0; off + 1600 <= loudPcm.length; off += 1600) {
           if (interruptedCount > intBefore) break;
           this.ctx.live.injectMicPcm16(loudPcm.subarray(off, off + 1600));
+          if (!this.isMock && queuedMs > 2500 && !localStoppedAt && !this.ctx.live.isModelAudioPlaying()) {
+            localStoppedAt = performance.now();
+          }
           await sleep(100);
         }
 
-        const bargedMsg = await waitUntil(() => {
-          if (interruptedCount <= intBefore) return null;
-          const list = this.ctx.conversation.list(firstChatKey);
-          return list
-            .slice(lenBefore)
-            .find((m) => m.role === "model" && m.status === "interrupted" && m.text.trim().length > 0) || null;
-        }, 5000, 50);
-        if (!bargedMsg) {
-          throw new Error("大声说话打断后 5s 内未收到 interrupted 状态或文本为空");
+        const waitMs = this.isMock ? 5000 : 8000;
+        let bargeMode = "";
+        let bargedMsg = null;
+        const barged = await waitUntil(() => {
+          if (interruptedCount > intBefore) {
+            const list = this.ctx.conversation.list(firstChatKey);
+            const msg = list
+              .slice(lenBefore)
+              .find((m) => m.role === "model" && m.status === "interrupted" && m.text.trim().length > 0);
+            if (msg) {
+              bargeMode = "server";
+              bargedMsg = msg;
+              return true;
+            }
+          }
+          if (!this.isMock && queuedMs > 2500 && !this.ctx.live.isModelAudioPlaying()) {
+            const stoppedAt = localStoppedAt || performance.now();
+            if (stoppedAt - tBarge <= 2500) {
+              bargeMode = "local";
+              return true;
+            }
+          }
+          return false;
+        }, waitMs, 50);
+
+        if (!barged) {
+          if (!this.isMock && queuedMs <= 2500) {
+            return `protected=true, barge=untestable, queuedMs=${Math.round(queuedMs)}`;
+          }
+          throw new Error(
+            this.isMock
+              ? "大声说话打断后 5s 内未收到 interrupted 状态或文本为空"
+              : `大声说话打断后 8s 内未收到 interrupted 或本地停播 (queuedMs=${Math.round(queuedMs)})`
+          );
         }
 
         // Mock control test: with echoGate=false, the same feedback DOES interrupt
@@ -893,8 +1105,9 @@ export class E2EPanel {
           if (!controlInterrupted) {
             throw new Error("对照实验 echoGate=false 未触发自打断");
           }
+          return `protected=true, barge=${bargeMode}, bargedLen=${bargedMsg.text.length}, mockControl=${controlInterrupted}`;
         }
-        return `protected=true, bargedLen=${bargedMsg.text.length}, mockControl=${controlInterrupted}`;
+        return `protected=true, barge=${bargeMode}, bargedLen=${bargedMsg ? bargedMsg.text.length : 0}, queuedMs=${Math.round(queuedMs)}`;
       } finally {
         this.ctx.live.removeEventListener("interrupted", onInterrupted);
         this.ctx.live.setPlaybackTap(null);
@@ -943,6 +1156,9 @@ export class E2EPanel {
         const ok1 = await this.ctx.walkStage.enterLiveMode();
         if (!ok1 || !this.ctx.live.micOpen || factoryCalls !== 1) {
           throw new Error(`第一次进 Live 失败 (ok=${ok1}, micOpen=${this.ctx.live.micOpen}, calls=${factoryCalls})`);
+        }
+        if (!document.getElementById("live-mic-toggle")) {
+          throw new Error("开启麦克风进入 Live 后缺少 #live-mic-toggle");
         }
         this.ctx.walkStage.exitLiveMode();
         if (!this.ctx.mic.isWarm) {

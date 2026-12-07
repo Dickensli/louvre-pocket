@@ -16,8 +16,9 @@ One shared web engine powers multiple museums through drop-in **Museum Content P
 ## Why Museum Pocket?
 
 - **Works 100% offline with zero API key**: Switch the top bar to **Local (`本地`)** for on-device visual artwork matching (`<25 ms` via Canvas2D RGB/HSV/dHash fingerprints), offline catalog search, interactive floorplans, curated bilingual stories, and pre-recorded MP3 audio.
-- **Seamless AI upgrade when online**: Switch to **API** to use the public [Google Gemini Developer API](https://ai.google.dev/) (`gemini-4-live`, `gemini-4-hydrogen`, `gemini-3.8-flash-tts`) for hands-free live voice + 1 fps camera conversation, photo Q&A, and studio-quality TTS.
-- **One unified conversation per artwork**: Text, voice-to-text (ASR), camera snapshots, local recognition, and Live voice share one slide-up transcript overlay isolated by artwork primary key (`artwork.id`) and per museum.
+- **Seamless AI upgrade when online**: Switch to **API** to use the public [Google Gemini Developer API](https://ai.google.dev/) (`gemini-4-live`, `gemini-4-hydrogen`, `gemini-3.8-flash-tts`, `gemini-3.5-transcribe`) for hands-free live voice + 1 fps camera conversation, photo Q&A (from either photo library or live camera in both text and Live modes), Gemini voice-note transcription, and studio-quality TTS.
+- **One unified conversation per artwork**: Text, Gemini voice notes (ASR), album/camera snapshots, local recognition, and Live voice turns (including interrupted turns) share one slide-up transcript overlay isolated by artwork primary key (`artwork.id`) and per museum — switching seamlessly between typed chat and Live mode while preserving context.
+- **Mobile voice ergonomics**: Client-side speaker echo guard prevents self-barge-in during playback, and warm microphone reuse avoids repeated mobile browser permission prompts across Live turns and voice notes.
 - **Dual-level wayfinding**: Room-level expandable walking directions plus an artwork-level **Next Highlight** button that automatically skips confirmed off-site loans.
 - **Responsive layout**: Single-column walk stage on phones; persistent side-by-side synced SVG floorplan + museum switcher on foldables, tablets, and desktop (`>= 720px`).
 
@@ -34,12 +35,15 @@ museum-pocket/
 ├── sw.js                         # Multi-museum offline Service Worker
 ├── src/
 │   ├── app.js                    # Unified controller + runtime museum hot-swap
+│   ├── version.js                # Shared app & Service Worker cache version
 │   ├── museum-registry.js        # Loads museums/index.json & museum.json configs
 │   ├── engine/                   # Shared engines (catalog, positioning, storage,
-│   │                             #   local-vision, audio-player, camera-lens,
-│   │                             #   connectivity, transport, gemini-bidi/snap/tts)
+│   │                             #   local-vision, audio-player, camera-lens, mic,
+│   │                             #   echo-gate, conversation, connectivity, transport,
+│   │                             #   gemini-bidi/snap/tts/transcribe)
 │   ├── ui/                       # Shared UI (map-view, walk-stage, locator-drawer,
-│   │                             #   tour-view, footprint-view, settings-modal, sim-panel)
+│   │                             #   tour-view, footprint-view, settings-modal,
+│   │                             #   sim-panel, e2e-panel)
 │   └── styles/                   # Design tokens & responsive theme
 ├── museums/
 │   ├── index.json                # Museum registry
@@ -48,8 +52,11 @@ museum-pocket/
 ├── bff/
 │   └── server.py                 # Optional hardened BFF proxy (keeps API keys server-side)
 └── scripts/
-    ├── mock_bff_server.py        # Zero-key mock Gemini 4 Live + fault-injection server
-    ├── test_museum_pocket.py     # Automated schema, hygiene & BFF security test suite
+    ├── mock_bff_server.py        # Zero-key mock Gemini + Transcribe + Live + fault server
+    ├── test_museum_pocket.py     # Automated schema, JS logic, hygiene & BFF security suite
+    ├── logic_tests.html          # Headless browser runner for pure-JS unit tests
+    ├── logic_tests.js            # Unit tests for ConversationStore, LiveTurnTracker & EchoGate
+    ├── real_api_probe.py         # Direct REST & Live WS contract probe (mock or real API)
     ├── build_visual_index.py     # Offline visual fingerprint generator (--museum <id|all>)
     ├── generate_audio.py         # Offline MP3 builder (edge-tts or Gemini 3.8 TTS)
     └── clone_voice.py            # Optional Gemini Voices API helper
@@ -95,13 +102,13 @@ All online AI capabilities use standard public endpoints on `generativelanguage.
 
 ## Testing & Self-Verification
 
-### Automated Schema, Security & BFF Tests
+### Automated Schema, JS Logic, Security & BFF Tests
 
 ```bash
 uv run --with aiohttp python3 scripts/test_museum_pocket.py
 ```
 
-Validates all bundled museum packs (`rooms.json` ↔ SVG `data-name`, zero loaned works in primary route stops, visual fingerprint coverage, Service Worker precache integrity), static zero-secret/zero-XSS checks, and live `bff/server.py` security guards (CSP, strict CORS, path-traversal blocking, method allowlisting).
+Validates all bundled museum packs (`rooms.json` ↔ SVG `data-name`, zero loaned works in primary route stops, visual fingerprint coverage, Service Worker precache integrity), static zero-secret/zero-XSS checks, pure-JS unit tests (`scripts/logic_tests.html` in headless Chrome/Chromium; override binary with `CHROME_BIN=/path/to/chrome` or skip via `MUSEUM_POCKET_SKIP_JS=1`), live `bff/server.py` security guards (`/api/snap`, `/api/tts`, `/api/transcribe`), and mock REST/Live contracts (including `scripts/real_api_probe.py` against the mock server).
 
 ### Interactive Browser Simulator (`?sim=1`, Zero API Key)
 
@@ -110,7 +117,29 @@ python3 scripts/mock_bff_server.py
 # Open http://127.0.0.1:8792/?sim=1 and click "一键跑完 10 项全馆自测"
 ```
 
-Runs 10 live browser end-to-end checks including Gemini 4 Live (`thinkingLevel=LOW`), synthetic 1 fps camera streaming, mid-session `contextUpdate`, `goAway` session resumption, abrupt `1006` reconnect, Hydrogen Snap + TTS caching, museum Wi-Fi captive-portal guard, on-device visual recognition, and live **Louvre ↔ Orsay** hot-swapping.
+Runs 10 live browser end-to-end checks including Gemini 4 Live, synthetic 1 fps camera streaming, mid-session `contextUpdate`, `goAway` session resumption, abrupt `1006` reconnect, Hydrogen Snap + TTS caching, museum Wi-Fi captive-portal guard, on-device visual recognition, and live **Louvre ↔ Orsay** hot-swapping.
+
+### Browser End-to-End Test Panel (`?e2e=1`, Mock or Real API Key)
+
+```bash
+MOCK_PORT=8792 python3 scripts/mock_bff_server.py
+# Zero-key mock run (supports &groups=text,asr,live or all):
+# Open http://127.0.0.1:8792/?e2e=1&mock=1&groups=all and click "▶ 运行端到端测试"
+# Real Gemini API run:
+# Open http://127.0.0.1:8792/?e2e=1, paste your key in Settings or pick a key file (kept in RAM only), and click "▶ 运行端到端测试"
+```
+
+Exercises the full composer UI across typed chat & retry recovery, multi-turn & cross-artwork memory isolation, photo attachments, Gemini voice-note ASR, Live speech/video/photo turns, echo gating, warm microphone reuse, and Live ↔ text continuity.
+
+### Direct API Contract Probe (`scripts/real_api_probe.py`)
+
+```bash
+# Against a live Gemini API key (read from file or GEMINI_API_KEY env; kept out of CLI args/logs)
+uv run --with aiohttp python3 scripts/real_api_probe.py --key-file /path/to/key --out probe_report.json
+
+# Against the local mock server
+GEMINI_API_KEY=mock-key uv run --with aiohttp python3 scripts/real_api_probe.py --base-url http://127.0.0.1:8792
+```
 
 ---
 

@@ -292,6 +292,8 @@ async def handle_snap(request: web.Request) -> web.Response:
 
     user_parts = [{"inlineData": {"mimeType": "image/jpeg", "data": b64}} for b64 in images[:3]]
     user_parts.append({"text": prompt or "Please highlight two visual details in this museum artwork."})
+    if history and history[-1]["role"] == "user":
+        user_parts = history.pop()["parts"] + user_parts
 
     upstream_body = {
         "contents": [*history, {"role": "user", "parts": user_parts}],

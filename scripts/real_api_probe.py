@@ -16,7 +16,6 @@ import argparse
 import asyncio
 import base64
 import json
-import math
 import os
 import re
 import struct
@@ -32,6 +31,19 @@ DEFAULT_BASE = "https://generativelanguage.googleapis.com"
 SAMPLE_MP3 = ROOT / "museums" / "louvre" / "audio" / "010062370.mp3"
 
 CN_DIGITS = str.maketrans("零〇一二两三四五六七八九０１２３４５６７８９", "0012234567890123456789")
+EN_DIGITS = {
+    "zero": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+}
+EN_DIGITS_RX = re.compile(r"\b(zero|one|two|three|four|five|six|seven|eight|nine)\b", re.I)
 
 
 def mask_secrets(text: str) -> str:
@@ -40,8 +52,9 @@ def mask_secrets(text: str) -> str:
 
 
 def normalize_digits(text: str) -> str:
-    s = str(text or "").translate(CN_DIGITS)
-    return re.sub(r"[\s,，\-_.。]", "", s)
+    s = EN_DIGITS_RX.sub(lambda m: EN_DIGITS[m.group(1).lower()], str(text or ""))
+    s = s.translate(CN_DIGITS)
+    return re.sub(r"[\s,，\-_.。千百十万、]", "", s)
 
 
 def is_loopback_base(base_url: str) -> bool:
@@ -129,14 +142,20 @@ def make_speech_pcm16_16k(seconds: int = 4) -> bytes:
     return proc.stdout
 
 
-def make_loud_tone_pcm16_16k(seconds: float = 1.0, amp: float = 0.4, freq: float = 440.0) -> bytes:
-    n = int(16000 * seconds)
-    buf = bytearray(n * 2)
-    scale = int(32767 * amp)
-    for i in range(n):
-        v = int(scale * math.sin(2 * math.pi * freq * (i / 16000.0)))
-        struct.pack_into("<h", buf, i * 2, max(-32768, min(32767, v)))
-    return bytes(buf)
+def peak_normalize_pcm16(pcm: bytes, target_peak: float = 0.8) -> bytes:
+    n = len(pcm) // 2
+    if n <= 0:
+        return pcm
+    samples = struct.unpack(f"<{n}h", pcm[: n * 2])
+    max_abs = max(abs(s) for s in samples)
+    if max_abs <= 0:
+        return pcm
+    scale = (32767.0 * target_peak) / max_abs
+    out = bytearray(n * 2)
+    for i, s in enumerate(samples):
+        v = int(round(s * scale))
+        struct.pack_into("<h", out, i * 2, max(-32768, min(32767, v)))
+    return bytes(out)
 
 
 def extract_gen_text(data: dict) -> str:
@@ -170,28 +189,33 @@ def ws_url_for(base_url: str, key: str) -> str:
 
 async def live_connect_and_setup(session: ClientSession, base_url: str, key: str):
     ws = await session.ws_connect(ws_url_for(base_url, key), heartbeat=15.0)
-    await ws.send_json(
-        {
-            "setup": {
-                "model": "models/gemini-4-live",
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Leda"}}},
-                },
-                "outputAudioTranscription": {},
-                "inputAudioTranscription": {},
-                "systemInstruction": {"parts": [{"text": "你是博物馆向导，请用简短中文回答。"}]},
+    try:
+        await ws.send_json(
+            {
+                "setup": {
+                    "model": "models/gemini-4-live",
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Leda"}}},
+                    },
+                    "outputAudioTranscription": {},
+                    "inputAudioTranscription": {},
+                    "systemInstruction": {"parts": [{"text": "你是博物馆向导，请用简短中文回答。"}]},
+                }
             }
-        }
-    )
-    while True:
-        msg = await asyncio.wait_for(ws.receive(), timeout=15.0)
-        if msg.type == WSMsgType.TEXT:
-            obj = json.loads(msg.data)
-            if "setupComplete" in obj:
-                return ws
-        elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
-            raise RuntimeError(f"WS closed during setup: {msg.type} {msg.data}")
+        )
+        while True:
+            msg = await asyncio.wait_for(ws.receive(), timeout=15.0)
+            if msg.type == WSMsgType.TEXT:
+                obj = json.loads(msg.data)
+                if "setupComplete" in obj:
+                    return ws
+            elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                raise RuntimeError(f"WS closed during setup: {msg.type} {msg.data}")
+    except Exception:
+        if not ws.closed:
+            await ws.close()
+        raise
 
 
 async def collect_live_turn(ws, timeout_s: float = 25.0):
@@ -200,12 +224,18 @@ async def collect_live_turn(ws, timeout_s: float = 25.0):
     out_text = []
     audio_chunks = 0
     interrupted = False
+    timed_out = False
     deadline = asyncio.get_event_loop().time() + timeout_s
     while True:
         rem = deadline - asyncio.get_event_loop().time()
         if rem <= 0:
+            timed_out = True
             break
-        msg = await asyncio.wait_for(ws.receive(), timeout=rem)
+        try:
+            msg = await asyncio.wait_for(ws.receive(), timeout=rem)
+        except asyncio.TimeoutError:
+            timed_out = True
+            break
         if msg.type != WSMsgType.TEXT:
             if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                 break
@@ -244,6 +274,7 @@ async def collect_live_turn(ws, timeout_s: float = 25.0):
         "output": "".join(out_text).strip(),
         "audio_chunks": audio_chunks,
         "interrupted": interrupted,
+        "timed_out": timed_out,
     }
 
 
@@ -263,14 +294,40 @@ async def run_probe(base_url: str, key: str) -> dict:
     async with ClientSession(timeout=timeout) as session:
         # 1. models
         try:
-            async with session.get(f"{base}/v1beta/models", headers={"x-goog-api-key": key}) as r:
-                data = await r.json()
-                names = {str(m.get("name", "")).removeprefix("models/") for m in data.get("models", [])}
-                want = {"gemini-4-hydrogen", "gemini-4-live", "gemini-3.8-flash-tts", "gemini-3.5-transcribe"}
-                missing = sorted(want - names)
-                record("models", True, r.status == 200 and not missing, f"status={r.status}, missing={missing}")
+            names = set()
+            page_token = ""
+            last_status = 0
+            pages = 0
+            for _ in range(10):
+                pages += 1
+                params = {"pageSize": "1000"}
+                if page_token:
+                    params["pageToken"] = page_token
+                async with session.get(
+                    f"{base}/v1beta/models",
+                    params=params,
+                    headers={"x-goog-api-key": key},
+                ) as r:
+                    last_status = r.status
+                    if r.status != 200:
+                        break
+                    data = await r.json()
+                    for m in data.get("models", []):
+                        if isinstance(m, dict):
+                            names.add(str(m.get("name", "")).removeprefix("models/"))
+                    page_token = str(data.get("nextPageToken") or "").strip()
+                    if not page_token:
+                        break
+            want = {"gemini-4-hydrogen", "gemini-4-live", "gemini-3.8-flash-tts", "gemini-3.5-transcribe"}
+            missing = sorted(want - names)
+            record(
+                "models",
+                True,
+                last_status == 200 and not missing,
+                f"status={last_status}, pages={pages}, count={len(names)}, missing={missing}",
+            )
         except Exception as exc:
-            record("models", True, False, str(exc))
+            record("models", True, False, f"{type(exc).__name__}: {exc or repr(exc)}")
 
         # 2. text_new
         try:
@@ -424,24 +481,32 @@ async def run_probe(base_url: str, key: str) -> dict:
         except Exception as exc:
             record("tts", False, False, str(exc))
 
-        # 8..15 Live WS checks
-        ws = None
-        try:
-            ws = await live_connect_and_setup(session, base, key)
-            record("live_setup", True, True, "setupComplete received")
+        # 8..15 Live WS checks (each isolated on its own WebSocket connection)
+        async def run_live_check(name: str, required: bool, fn):
+            ws = None
+            try:
+                ws = await live_connect_and_setup(session, base, key)
+                ok, detail = await fn(ws)
+                record(name, required, ok, detail)
+            except Exception as exc:
+                record(name, required, False, f"{type(exc).__name__}: {exc or repr(exc)}")
+            finally:
+                if ws is not None and not ws.closed:
+                    await ws.close()
 
-            # live_text
+        async def check_live_setup(_ws):
+            return True, "setupComplete received"
+
+        async def check_live_text(ws):
             await ws.send_json({"realtimeInput": {"text": "你好，请用一句话介绍蒙娜丽莎。"}})
             t_res = await collect_live_turn(ws)
             ev_summary = ",".join(dict.fromkeys(t_res["events"]))
-            record(
-                "live_text",
-                True,
+            return (
                 bool(t_res["output"] or t_res["audio_chunks"] > 0),
-                f"events=[{ev_summary}], out={t_res['output'][:40]}",
+                f"events=[{ev_summary}], out={t_res['output'][:40]}" + (", timedOut=True" if t_res["timed_out"] else ""),
             )
 
-            # live_seed_recall
+        async def check_live_seed_recall(ws):
             await ws.send_json(
                 {
                     "clientContent": {
@@ -455,23 +520,24 @@ async def run_probe(base_url: str, key: str) -> dict:
             )
             await ws.send_json({"realtimeInput": {"text": "我刚才让你记住的暗号是什么？"}})
             s_res = await collect_live_turn(ws)
-            record("live_seed_recall", True, "蓝孔雀" in s_res["output"], f"out={s_res['output'][:50]}")
+            return (
+                "蓝孔雀" in s_res["output"],
+                f"out={s_res['output'][:50]}" + (", timedOut=True" if s_res["timed_out"] else ""),
+            )
 
-            # live_photo_video_text
+        async def check_live_photo_video_text(ws):
             jpg_8315 = make_digit_jpeg_bytes("8315", append_mock_tag=is_mock)
             b64_8315 = base64.b64encode(jpg_8315).decode("ascii")
             await ws.send_json({"realtimeInput": {"video": {"mimeType": "image/jpeg", "data": b64_8315}}})
             await asyncio.sleep(0.35)
             await ws.send_json({"realtimeInput": {"text": "这张图里的四位数字是多少？只回答数字。"}})
             pv_res = await collect_live_turn(ws)
-            record(
-                "live_photo_video_text",
-                True,
+            return (
                 "8315" in normalize_digits(pv_res["output"]),
-                f"out={pv_res['output'][:50]}",
+                f"out={pv_res['output'][:50]}" + (", timedOut=True" if pv_res["timed_out"] else ""),
             )
 
-            # live_photo_client_content (informational)
+        async def check_live_photo_client_content(ws):
             jpg_4729 = make_digit_jpeg_bytes("4729", append_mock_tag=is_mock)
             b64_4729 = base64.b64encode(jpg_4729).decode("ascii")
             await ws.send_json(
@@ -491,14 +557,12 @@ async def run_probe(base_url: str, key: str) -> dict:
                 }
             )
             pc_res = await collect_live_turn(ws)
-            record(
-                "live_photo_client_content",
-                False,
+            return (
                 "4729" in normalize_digits(pc_res["output"]),
-                f"out={pc_res['output'][:50]}",
+                f"out={pc_res['output'][:50]}" + (", timedOut=True" if pc_res["timed_out"] else ""),
             )
 
-            # live_audio_in
+        async def check_live_audio_in(ws):
             pcm_speech = make_speech_pcm16_16k(4)
             pcm_full = pcm_speech + (b"\x00" * (16000 * 2))  # + 1s silence
             for off in range(0, len(pcm_full), 3200):
@@ -516,20 +580,27 @@ async def run_probe(base_url: str, key: str) -> dict:
                     }
                 )
                 await asyncio.sleep(0.1)
+            await ws.send_json({"realtimeInput": {"audioStreamEnd": True}})
             a_res = await collect_live_turn(ws)
-            record(
-                "live_audio_in",
-                True,
+            return (
                 bool(a_res["input"] and (a_res["output"] or a_res["audio_chunks"] > 0)),
-                f"in={a_res['input'][:25]}, out={a_res['output'][:35]}",
+                f"in={a_res['input'][:25]}, out={a_res['output'][:35]}" + (", timedOut=True" if a_res["timed_out"] else ""),
             )
 
-            # live_barge_in
-            await ws.send_json({"realtimeInput": {"text": "请用大约二十秒介绍一下蒙娜丽莎。"}})
+        async def check_live_barge_in(ws):
+            await ws.send_json({"realtimeInput": {"text": "请用大约二十秒到一分钟，详细介绍一下蒙娜丽莎。"}})
             saw_audio = False
             deadline = asyncio.get_event_loop().time() + 15.0
-            while asyncio.get_event_loop().time() < deadline:
-                m = await asyncio.wait_for(ws.receive(), timeout=10.0)
+            while True:
+                rem = deadline - asyncio.get_event_loop().time()
+                if rem <= 0:
+                    break
+                try:
+                    m = await asyncio.wait_for(ws.receive(), timeout=rem)
+                except asyncio.TimeoutError:
+                    break
+                if m.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                    break
                 if m.type != WSMsgType.TEXT:
                     continue
                 obj = json.loads(m.data)
@@ -538,16 +609,20 @@ async def run_probe(base_url: str, key: str) -> dict:
                 if any(isinstance(p, dict) and p.get("inlineData") for p in parts):
                     saw_audio = True
                     break
-            loud = make_loud_tone_pcm16_16k(1.0, amp=0.4)
             got_interrupted = False
+            timed_out = False
             if saw_audio:
-                for off in range(0, len(loud), 3200):
+                barge_speech = peak_normalize_pcm16(make_speech_pcm16_16k(3), target_peak=0.8)
+                for off in range(0, len(barge_speech), 3200):
+                    chunk = barge_speech[off : off + 3200]
+                    if not chunk:
+                        continue
                     await ws.send_json(
                         {
                             "realtimeInput": {
                                 "audio": {
                                     "mimeType": "audio/pcm;rate=16000",
-                                    "data": base64.b64encode(loud[off : off + 3200]).decode("ascii"),
+                                    "data": base64.b64encode(chunk).decode("ascii"),
                                 }
                             }
                         }
@@ -555,9 +630,13 @@ async def run_probe(base_url: str, key: str) -> dict:
                     await asyncio.sleep(0.1)
                 b_res = await collect_live_turn(ws, timeout_s=8.0)
                 got_interrupted = b_res["interrupted"]
-            record("live_barge_in", True, got_interrupted, f"sawAudio={saw_audio}, interrupted={got_interrupted}")
+                timed_out = b_res["timed_out"]
+            return (
+                got_interrupted,
+                f"sawAudio={saw_audio}, interrupted={got_interrupted}, timedOut={timed_out}",
+            )
 
-            # live_context_update (informational)
+        async def check_live_context_update(ws):
             await ws.send_json(
                 {
                     "contextUpdate": {
@@ -567,15 +646,19 @@ async def run_probe(base_url: str, key: str) -> dict:
             )
             await ws.send_json({"realtimeInput": {"text": "我现在在哪个展厅？"}})
             cu_res = await collect_live_turn(ws)
-            record("live_context_update", False, bool(cu_res["output"]), f"out={cu_res['output'][:50]}")
-        except Exception as exc:
-            if not any(r["name"] == "live_setup" for r in results):
-                record("live_setup", True, False, str(exc))
-            else:
-                record("live_runtime", True, False, str(exc))
-        finally:
-            if ws is not None and not ws.closed:
-                await ws.close()
+            return (
+                bool(cu_res["output"]),
+                f"out={cu_res['output'][:50]}" + (", timedOut=True" if cu_res["timed_out"] else ""),
+            )
+
+        await run_live_check("live_setup", True, check_live_setup)
+        await run_live_check("live_text", True, check_live_text)
+        await run_live_check("live_seed_recall", True, check_live_seed_recall)
+        await run_live_check("live_photo_video_text", True, check_live_photo_video_text)
+        await run_live_check("live_photo_client_content", False, check_live_photo_client_content)
+        await run_live_check("live_audio_in", True, check_live_audio_in)
+        await run_live_check("live_barge_in", True, check_live_barge_in)
+        await run_live_check("live_context_update", False, check_live_context_update)
 
     req_fail = sum(1 for r in results if r["required"] and not r["ok"])
     return {
@@ -603,6 +686,7 @@ def main():
         sys.exit(2)
 
     report = asyncio.run(run_probe(args.base_url, key))
+    print(f"SUMMARY required_pass={report['requiredPass']} required_fail={report['requiredFail']}")
     if args.out:
         Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     if report["requiredFail"] > 0:
