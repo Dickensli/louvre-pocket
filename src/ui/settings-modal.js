@@ -12,6 +12,7 @@ import {
   clearRuntimeSecrets,
   hasApiKeyInMemory,
   hasProxyTokenInMemory,
+  sanitizeBffUrl,
   setApiKeyInMemory,
   setProxyTokenInMemory,
 } from "../engine/storage.js";
@@ -186,8 +187,13 @@ export function openSettingsModal(modalRoot, ctx) {
       if (recTarget === "source") recSourceBtn.textContent = sourceWavB64 ? "✅ 已录 (重录)" : "🎙️ 1. 录 15 秒自然说话";
       if (recTarget === "consent") recConsentBtn.textContent = consentWavB64 ? "✅ 已录 (重录)" : "🎙️ 2. 录授权声明";
       try {
-        activeRecorder = new WavMicRecorder();
-        await activeRecorder.start();
+        const rec = new WavMicRecorder();
+        activeRecorder = rec;
+        const started = await rec.start();
+        if (!isOpen || !started || activeRecorder !== rec) {
+          rec.stopToWav24kBase64();
+          return;
+        }
         recTarget = which;
         btn.textContent = "⏹ 正在录音…点此结束";
         vrStatusEl.textContent =
@@ -212,7 +218,7 @@ export function openSettingsModal(modalRoot, ctx) {
       const tempPrefs = {
         ...ctx.getPrefs(),
         transportMode: modeSelect.value,
-        bffUrl: bffUrlInput.value.trim() || "http://127.0.0.1:8787",
+        bffUrl: sanitizeBffUrl(bffUrlInput.value.trim(), "http://127.0.0.1:8787"),
         ttsModelName: ttsModelInput.value.trim() || "gemini-3.8-flash-tts",
       };
       const res = await createReplicatedVoice({
@@ -260,7 +266,7 @@ export function openSettingsModal(modalRoot, ctx) {
       id: "set-offline-lock",
       name: "offlineLock",
       type: "checkbox",
-      checked: Boolean(prefs.offlineLock),
+      checked: Boolean(prefs.offlineLock || prefs.execMode === "local"),
       style: { marginRight: "8px" },
     });
 
@@ -311,10 +317,10 @@ export function openSettingsModal(modalRoot, ctx) {
         setProxyTokenInMemory(proxyTokenInput.value.trim());
       }
       const prevPrefs = ctx.getPrefs();
-      const rawBff = bffUrlInput.value.trim() || "http://127.0.0.1:8787";
-      const safeBffUrl = /^https?:\/\/[^/\s]+/i.test(rawBff) ? rawBff : "http://127.0.0.1:8787";
-      if (rawBff !== safeBffUrl) {
-        showToast("BFF 地址需以 http:// 或 https:// 开头，已回退默认地址", 3200);
+      const rawBff = bffUrlInput.value.trim();
+      const safeBffUrl = sanitizeBffUrl(rawBff || "http://127.0.0.1:8787", "http://127.0.0.1:8787");
+      if (rawBff && rawBff.replace(/\/+$/, "") !== safeBffUrl) {
+        showToast("BFF 地址格式无效（需合法 http(s):// 且不含空格/参数），已回退默认地址", 3200);
       }
       ctx.updatePrefs({
         transportMode: modeSelect.value,
@@ -330,6 +336,7 @@ export function openSettingsModal(modalRoot, ctx) {
         preferGeminiTtsOnline: geminiTtsChk.checked,
         gpsAutoSuggest: gpsSuggestChk.checked,
         offlineLock: offlineLockChk.checked,
+        execMode: offlineLockChk.checked ? "local" : "api",
       });
       if (
         offlineLockChk.checked ||

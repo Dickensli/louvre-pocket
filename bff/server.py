@@ -211,21 +211,30 @@ async def handle_snap(request: web.Request) -> web.Response:
 
     prompt = str(body.get("prompt") or "").strip()[:1200]
     sys_inst = str(body.get("systemInstruction") or "").strip()[:4800]
+    raw_images = body.get("imagesBase64")
+    if raw_images is not None and not isinstance(raw_images, list):
+        return web.json_response({"ok": False, "error": "Field 'imagesBase64' must be a list"}, status=400, headers=headers)
     images = []
-    if isinstance(body.get("imagesBase64"), list):
-        images.extend(str(x).strip() for x in body["imagesBase64"][:3] if x)
-    single_img = str(body.get("imageBase64") or "").strip()
+    if isinstance(raw_images, list):
+        images.extend(str(x).strip() for x in raw_images[:3] if isinstance(x, str) and x.strip())
+    single_img = str(body.get("imageBase64") or "").strip() if isinstance(body.get("imageBase64"), str) else ""
     if single_img and single_img not in images:
         images.insert(0, single_img)
 
     if sum(len(x) for x in images) > 900_000:
         return web.json_response({"ok": False, "error": "Image payload too large"}, status=413, headers=headers)
 
+    raw_history = body.get("history")
+    if raw_history is not None and not isinstance(raw_history, list):
+        return web.json_response({"ok": False, "error": "Field 'history' must be a list"}, status=400, headers=headers)
+
     history = []
-    for turn in (body.get("history") or [])[-6:]:
+    for turn in (raw_history or [])[-6:]:
+        if not isinstance(turn, dict):
+            continue
         role = turn.get("role")
-        parts = turn.get("parts") or []
-        if role in ("user", "model") and parts and isinstance(parts[0], dict):
+        parts = turn.get("parts")
+        if role in ("user", "model") and isinstance(parts, list) and parts and isinstance(parts[0], dict):
             txt = str(parts[0].get("text") or "").strip()[:800]
             if txt:
                 history.append({"role": role, "parts": [{"text": txt}]})
@@ -257,13 +266,24 @@ async def handle_snap(request: web.Request) -> web.Response:
                         headers=headers,
                     )
                 data = await resp.json()
-                candidates = data.get("candidates") or []
+                if not isinstance(data, dict):
+                    return web.json_response(
+                        {"ok": False, "error": "Invalid upstream response"},
+                        status=502,
+                        headers=headers,
+                    )
+                candidates = data.get("candidates")
+                if not isinstance(candidates, list):
+                    candidates = []
                 first_cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
-                parts = (first_cand.get("content") or {}).get("parts") or []
+                content = first_cand.get("content")
+                parts = content.get("parts") if isinstance(content, dict) else []
+                if not isinstance(parts, list):
+                    parts = []
                 answer = "".join(
                     p.get("text", "")
                     for p in parts
-                    if isinstance(p, dict) and not p.get("thought")
+                    if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
                 ).strip()
                 return web.json_response({"ok": True, "answer": answer}, headers=headers)
     except asyncio.TimeoutError:
@@ -342,12 +362,24 @@ async def handle_tts(request: web.Request) -> web.Response:
                         headers=headers,
                     )
                 data = await resp.json()
+                if not isinstance(data, dict):
+                    return web.json_response(
+                        {"ok": False, "error": "Invalid upstream TTS response"},
+                        status=502,
+                        headers=headers,
+                    )
+                steps = data.get("steps")
+                if not isinstance(steps, list):
+                    steps = []
                 audio_part = None
-                for step in reversed(data.get("steps") or []):
-                    if step.get("type") != "model_output":
+                for step in reversed(steps):
+                    if not isinstance(step, dict) or step.get("type") != "model_output":
                         continue
-                    for c in step.get("content") or []:
-                        if c.get("type") == "audio" and c.get("data"):
+                    content = step.get("content")
+                    if not isinstance(content, list):
+                        continue
+                    for c in content:
+                        if isinstance(c, dict) and c.get("type") == "audio" and isinstance(c.get("data"), str) and c.get("data"):
                             audio_part = c
                             break
                     if audio_part:
@@ -444,6 +476,8 @@ async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
     async with ClientSession() as session:
         try:
             async with session.ws_connect(upstream_url, heartbeat=15.0) as upstream_ws:
+                upstream_close = {"code": None, "reason": ""}
+
                 async def c2u():
                     async for msg in client_ws:
                         if msg.type == WSMsgType.TEXT:
@@ -459,7 +493,13 @@ async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
                             await client_ws.send_str(msg.data)
                         elif msg.type == WSMsgType.BINARY:
                             await client_ws.send_bytes(msg.data)
-                        elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                        elif msg.type == WSMsgType.CLOSE:
+                            if isinstance(msg.data, int):
+                                upstream_close["code"] = msg.data
+                            if isinstance(msg.extra, str):
+                                upstream_close["reason"] = msg.extra
+                            break
+                        elif msg.type == WSMsgType.ERROR:
                             break
 
                 _done, pending = await asyncio.wait(
@@ -470,10 +510,23 @@ async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
                     task.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
+
+                # Propagate upstream WS close code (e.g., 1008/4003 auth/model errors) to client cleanly
+                if not client_ws.closed:
+                    code = upstream_close["code"] if upstream_close["code"] is not None else upstream_ws.close_code
+                    if isinstance(code, int) and (
+                        code in (1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011)
+                        or 3000 <= code <= 4999
+                    ):
+                        reason_bytes = (upstream_close["reason"] or "").encode("utf-8", errors="ignore")[:123]
+                        await client_ws.close(code=code, message=reason_bytes)
+                    elif upstream_ws.closed:
+                        await client_ws.close(code=1011, message=b"Upstream closed")
         except asyncio.CancelledError:
             raise
         except Exception:
-            await client_ws.close(code=1011, message=b"Upstream connection failed")
+            if not client_ws.closed:
+                await client_ws.close(code=1011, message=b"Upstream connection failed")
 
     return client_ws
 

@@ -13,7 +13,7 @@ async function buildRangeResponse(fullResp, rangeHeader) {
   const buf = await fullResp.arrayBuffer();
   const total = buf.byteLength;
   const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader || "").trim());
-  if (!match || !total) {
+  if (!match || (match[1] === "" && match[2] === "") || !total) {
     return new Response(buf, {
       status: 200,
       headers: {
@@ -23,12 +23,21 @@ async function buildRangeResponse(fullResp, rangeHeader) {
       },
     });
   }
-  let start = match[1] === "" ? 0 : Number.parseInt(match[1], 10);
-  let end = match[2] === "" ? total - 1 : Number.parseInt(match[2], 10);
+  let start;
+  let end;
   if (match[1] === "" && match[2] !== "") {
     const suffixLen = Number.parseInt(match[2], 10);
+    if (Number.isNaN(suffixLen) || suffixLen <= 0) {
+      return new Response("", {
+        status: 416,
+        headers: { "Content-Range": `bytes */${total}` },
+      });
+    }
     start = Math.max(0, total - suffixLen);
     end = total - 1;
+  } else {
+    start = Number.parseInt(match[1], 10);
+    end = match[2] === "" ? total - 1 : Number.parseInt(match[2], 10);
   }
   if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= total || start > end) {
     return new Response("", {
@@ -48,6 +57,65 @@ async function buildRangeResponse(fullResp, rangeHeader) {
       "Content-Length": String(slice.byteLength),
     },
   });
+}
+
+function isSameOriginResponse(resp) {
+  if (!resp || resp.type === "opaque" || resp.type === "error") return false;
+  if (resp.url) {
+    try {
+      if (new URL(resp.url).origin !== self.location.origin) return false;
+    } catch (_err) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidAudioResponse(resp, allow206 = false) {
+  if (!isSameOriginResponse(resp)) return false;
+  const okStatus = resp.status === 200 || (allow206 && resp.status === 206);
+  if (!okStatus) return false;
+  const ct = (resp.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("text/html")) return false;
+  return ct.startsWith("audio/") || ct.includes("octet-stream") || ct === "";
+}
+
+async function isValidAssetResponse(url, req, resp) {
+  if (!isSameOriginResponse(resp) || resp.status !== 200) return false;
+  const ct = (resp.headers.get("content-type") || "").toLowerCase();
+  const path = url.pathname.toLowerCase();
+
+  if (path.endsWith(".js") || path.endsWith(".mjs")) {
+    return (ct.includes("javascript") || ct.includes("ecmascript")) && !ct.includes("text/html");
+  }
+  if (path.endsWith(".css")) {
+    return ct.includes("text/css") && !ct.includes("text/html");
+  }
+  if (path.endsWith(".json") || path.endsWith(".webmanifest")) {
+    return (
+      (ct.includes("json") || (path.endsWith(".webmanifest") && ct.includes("octet-stream"))) &&
+      !ct.includes("text/html")
+    );
+  }
+  if (path.endsWith(".svg")) {
+    return ct.includes("svg") && !ct.includes("text/html");
+  }
+  if (/\.(png|jpe?g|webp|ico|gif)$/i.test(path)) {
+    return ct.startsWith("image/") && !ct.includes("text/html");
+  }
+  if (path.endsWith(".mp3") || path.endsWith(".wav")) {
+    return isValidAudioResponse(resp, false);
+  }
+  if ((req && req.mode === "navigate") || path.endsWith("/") || path.endsWith(".html")) {
+    if (!ct.includes("text/html")) return false;
+    try {
+      const html = await resp.clone().text();
+      return html.includes('id="walk-stage"');
+    } catch (_err) {
+      return false;
+    }
+  }
+  return !ct.includes("text/html");
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -113,7 +181,11 @@ self.addEventListener("install", (event) => {
     caches.open(CACHE_VERSION).then(async (cache) => {
       for (const asset of PRECACHE_ASSETS) {
         try {
-          await cache.add(new Request(asset, { cache: "reload" }));
+          const req = new Request(asset, { cache: "reload" });
+          const resp = await fetch(req);
+          if (await isValidAssetResponse(new URL(asset, self.location.href), req, resp)) {
+            await cache.put(asset, resp);
+          }
         } catch (_err) {
           // Allow partial install during dev; verify step reports exact coverage
         }
@@ -187,7 +259,7 @@ self.addEventListener("message", (event) => {
               continue;
             }
             const resp = await fetch(u);
-            if (resp && resp.status === 200) {
+            if (isValidAudioResponse(resp, false)) {
               await cache.put(u, resp);
               done += 1;
             }
@@ -303,33 +375,48 @@ self.addEventListener("fetch", (event) => {
     url.pathname.includes("/audio/") &&
     url.pathname.endsWith(".mp3")
   ) {
+    let finishBgAudio = null;
+    event.waitUntil(
+      new Promise((resolve) => {
+        finishBgAudio = resolve;
+      })
+    );
     event.respondWith(
       caches.open(AUDIO_CACHE).then(async (cache) => {
-        const rangeHeader = req.headers.get("range");
-        const cacheKeyUrl = url.origin + url.pathname;
-        const hit = await cache.match(cacheKeyUrl);
-        if (hit) {
-          return rangeHeader ? buildRangeResponse(hit, rangeHeader) : hit;
-        }
+        let delegatedBg = false;
         try {
+          const rangeHeader = req.headers.get("range");
+          const cacheKeyUrl = url.origin + url.pathname;
+          const hit = await cache.match(cacheKeyUrl);
+          if (hit) {
+            return rangeHeader ? buildRangeResponse(hit, rangeHeader) : hit;
+          }
           const net = await fetch(req);
-          if (net && net.status === 200) {
+          if (isValidAudioResponse(net, false)) {
             cache.put(cacheKeyUrl, net.clone()).catch(() => {});
             return rangeHeader ? buildRangeResponse(net, rangeHeader) : net;
           }
-          if (net && net.status === 206) {
-            // Background-fetch the full 200 file so subsequent offline plays & seeks work seamlessly
+          if (isValidAudioResponse(net, true) && net.status === 206) {
+            // Keep SW alive via event.waitUntil while background-caching the full 200 MP3 for offline seeks
+            delegatedBg = true;
             fetch(cacheKeyUrl)
               .then((full) => {
-                if (full && full.status === 200) {
-                  cache.put(cacheKeyUrl, full).catch(() => {});
+                if (isValidAudioResponse(full, false)) {
+                  return cache.put(cacheKeyUrl, full).catch(() => {});
                 }
               })
-              .catch(() => {});
+              .catch(() => {})
+              .finally(() => finishBgAudio && finishBgAudio());
+            return net;
           }
-          return net;
+          if (net && (net.status === 404 || net.status === 416)) {
+            return net;
+          }
+          return new Response("Offline audio unavailable", { status: 503 });
         } catch (_err) {
           return new Response("Offline audio unavailable", { status: 503 });
+        } finally {
+          if (!delegatedBg && finishBgAudio) finishBgAudio();
         }
       })
     );
@@ -338,6 +425,7 @@ self.addEventListener("fetch", (event) => {
 
   // Same-origin app shell HTML/JS/CSS -> Network-First (1.8s fast timeout) so updates apply on 1 refresh,
   // while falling back instantaneously to offline cache inside the museum.
+  // Strictly validates HTTP 200 + expected Content-Type to prevent captive-portal cache poisoning & 5xx overrides.
   if (url.origin === self.location.origin) {
     const isAppCode =
       req.mode === "navigate" ||
@@ -347,18 +435,26 @@ self.addEventListener("fetch", (event) => {
       url.pathname.endsWith(".css");
 
     if (isAppCode) {
+      let finishBgRefresh = null;
+      event.waitUntil(
+        new Promise((resolve) => {
+          finishBgRefresh = resolve;
+        })
+      );
       event.respondWith(
         caches.open(CACHE_VERSION).then(async (cache) => {
           const cacheKey = req.mode === "navigate" ? "./index.html" : req;
           const cached = await cache.match(cacheKey, { ignoreSearch: true });
           const netPromise = fetch(req, { cache: "no-cache" })
-            .then((net) => {
-              if (net && net.status === 200) {
-                cache.put(cacheKey, net.clone()).catch(() => {});
+            .then(async (net) => {
+              if (!(await isValidAssetResponse(url, req, net))) {
+                return null;
               }
+              await cache.put(cacheKey, net.clone()).catch(() => {});
               return net;
             })
             .catch(() => null);
+          netPromise.finally(() => finishBgRefresh && finishBgRefresh());
 
           if (!cached) {
             const net = await netPromise;
@@ -388,10 +484,14 @@ self.addEventListener("fetch", (event) => {
         if (hit) return hit;
         try {
           const net = await fetch(req);
-          if (net && net.status === 200) {
+          if (await isValidAssetResponse(url, req, net)) {
             cache.put(req, net.clone()).catch(() => {});
+            return net;
           }
-          return net;
+          if (net && (net.status === 404 || net.status === 416)) {
+            return net;
+          }
+          return new Response("Offline", { status: 503 });
         } catch (_err) {
           return new Response("Offline", { status: 503 });
         }

@@ -20,12 +20,18 @@ export class CameraLensEngine extends EventTarget {
     this.ctx = this.canvas.getContext("2d");
     this.frameTimer = null;
     this.startGen = 0;
+    this.lastSynthetic = false;
+    this.lastSyntheticArtwork = null;
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && this.wantedActive && !this.noPhotoLocked) {
         const track = this.stream?.getVideoTracks()?.[0];
         if (!track || track.readyState !== "live") {
-          this.start(this.videoEl);
+          if (this.lastSynthetic) {
+            this.startSyntheticFeed(this.videoEl, this.lastSyntheticArtwork);
+          } else {
+            this.start(this.videoEl);
+          }
         }
       }
     });
@@ -58,6 +64,7 @@ export class CameraLensEngine extends EventTarget {
       return false;
     }
     if (videoEl) this.videoEl = videoEl;
+    this.lastSynthetic = false;
     this.wantedActive = true;
     const myGen = ++this.startGen;
 
@@ -133,6 +140,10 @@ export class CameraLensEngine extends EventTarget {
     }
     if (videoEl) this.videoEl = videoEl;
     this.stop(false);
+    this.lastSynthetic = true;
+    this.lastSyntheticArtwork = artwork;
+    this.wantedActive = true;
+    const myGen = ++this.startGen;
 
     const simCanvas = document.createElement("canvas");
     simCanvas.width = 640;
@@ -169,6 +180,7 @@ export class CameraLensEngine extends EventTarget {
     };
 
     if (typeof simCanvas.captureStream !== "function") {
+      this.wantedActive = false;
       this.#emit("error", { message: "当前浏览器不支持 Canvas captureStream 模拟镜头" });
       return false;
     }
@@ -181,8 +193,15 @@ export class CameraLensEngine extends EventTarget {
       this.videoEl.srcObject = this.stream;
       await this.videoEl.play().catch(() => {});
     }
+    if (myGen !== this.startGen || !this.wantedActive || this.noPhotoLocked) {
+      if (this.simTimer) {
+        window.clearInterval(this.simTimer);
+        this.simTimer = null;
+      }
+      this.stopStreamOnly();
+      return false;
+    }
     this.active = true;
-    this.wantedActive = true;
     this.#emit("state", { active: true, synthetic: true });
     return true;
   }

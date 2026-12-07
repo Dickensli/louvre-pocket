@@ -38,6 +38,7 @@ export class WalkStageView {
     // Slide-Up Conversation Overlay & Unified Composer State
     this.chatOpen = false;
     this.cameraOpen = false;
+    this.cameraSynthetic = false;
     this.liveActive = false; // Hands-free continuous Gemini 4 Live toggle
     this.micActive = false;
     this.asrListening = false;
@@ -213,6 +214,7 @@ export class WalkStageView {
   async openCameraInline({ synthetic = false } = {}) {
     const myEpoch = ++this.cameraEpoch;
     this.cameraOpen = true;
+    this.cameraSynthetic = Boolean(synthetic);
     this.chatOpen = true;
     this.renderChatSheet();
     this.renderDock();
@@ -231,7 +233,7 @@ export class WalkStageView {
           this.ctx.live.sendVideoFrame(b64);
         }
       }, 1000);
-    } else {
+    } else if (!this.ctx.camera.noPhotoLocked) {
       this.cameraOpen = false;
     }
     this.renderChatSheet();
@@ -242,6 +244,7 @@ export class WalkStageView {
   closeCameraInline() {
     this.cameraEpoch += 1;
     this.cameraOpen = false;
+    this.cameraSynthetic = false;
     this.ctx.camera.stop(true);
     this.ctx.positioning.disableCompass();
     this.renderChatSheet();
@@ -1264,7 +1267,9 @@ export class WalkStageView {
         el("div", { class: "inline-camera-hud" }, [
           el("span", {
             class: "lens-status-chip",
-            text: this.ctx.live.isConnected()
+            text: locked
+              ? "🔒 禁拍隐私锁已开启（点右侧解锁恢复镜头）"
+              : this.ctx.live.isConnected() && camOn
               ? `🟢 1fps 实时传给 Live · Salle ${room?.room || ""}`
               : camOn
               ? `📷 ${isLocal ? "本地离线识图" : "API 图解"} · Salle ${room?.room || ""}`
@@ -1276,11 +1281,15 @@ export class WalkStageView {
               {
                 class: "pill-btn pill-btn-sm",
                 type: "button",
-                onClick: () => {
+                onClick: async () => {
                   const next = !this.ctx.camera.noPhotoLocked;
-                  this.ctx.camera.setNoPhotoLock(next);
                   this.ctx.updatePrefs({ noPhotoLock: next });
-                  this.renderChatSheet();
+                  if (!next && this.cameraOpen) {
+                    await this.openCameraInline({ synthetic: this.cameraSynthetic });
+                  } else {
+                    this.renderChatSheet();
+                    this.renderDock();
+                  }
                 },
               },
               [locked ? "🔒 禁拍" : "🔓"]

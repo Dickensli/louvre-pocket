@@ -21,9 +21,12 @@ Checks:
 import asyncio
 import base64
 import json
+import os
 import py_compile
 import re
 import shutil
+import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -135,9 +138,13 @@ def test_sw_precache():
     assets = re.findall(r'"([^"]+)"', m.group(1))
     missing = [a for a in assets if a != "./" and not (ROOT / a.lstrip("./")).exists()]
     assert not missing, f"Missing SW precache assets: {missing}"
-    assert "buildRangeResponse" in sw_txt and "net.status === 200" in sw_txt, "sw.js missing HTTP 206 Range / status===200 cache guards"
+    assert "buildRangeResponse" in sw_txt and "isValidAssetResponse" in sw_txt and "isValidAudioResponse" in sw_txt, (
+        "sw.js missing HTTP 206 Range / Content-Type anti-poisoning guards"
+    )
+    assert 'match[1] === "" && match[2] === ""' in sw_txt, "sw.js missing invalid bytes=- Range guard"
+    assert "event.waitUntil(" in sw_txt, "sw.js missing event.waitUntil for background caching"
     assert "ALLOWED_THUMB_HOSTS" in sw_txt, "sw.js missing Wikimedia thumbnail host allowlist"
-    print(f"  [PASS] sw.js PRECACHE_ASSETS: {len(assets)}/{len(assets)} exist on disk + Range/206 & allowlist guards")
+    print(f"  [PASS] sw.js PRECACHE_ASSETS: {len(assets)}/{len(assets)} exist on disk + Range/206, Content-Type & waitUntil guards")
 
 
 def test_security_and_hygiene():
@@ -241,7 +248,162 @@ async def test_bff_security():
         assert bff_server._check_rate_limit("127.0.0.99", "snap", limit=30)
         bff_server._RATE_WINDOW.clear()
 
-    print("  [PASS] bff/server.py security: CSP/headers, strict CORS, CSWSH WS Origin guard, traversal blocking, method guard, JSON/rate-limit guards")
+        # 9. Malformed nested JSON shapes, malformed upstream shapes, and WS 1008 close-code propagation
+        from aiohttp import web
+
+        upstream_state = {"snap": {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}, "tts": {"steps": []}}
+
+        async def mock_gen(_req):
+            return web.json_response(upstream_state["snap"])
+
+        async def mock_tts(_req):
+            return web.json_response(upstream_state["tts"])
+
+        async def mock_ws(req):
+            ws = web.WebSocketResponse()
+            await ws.prepare(req)
+            await ws.close(code=1008, message=b"Policy violation")
+            return ws
+
+        up_app = web.Application()
+        up_app.router.add_post("/{tail:.*}", mock_gen)
+        up_app.router.add_get("/ws", mock_ws)
+        tts_app = web.Application()
+        tts_app.router.add_post("/interactions", mock_tts)
+
+        orig_key = bff_server.GEMINI_API_KEY
+        orig_http = bff_server.PUBLIC_GEMINI_HTTP
+        orig_inter = bff_server.PUBLIC_GEMINI_INTERACTIONS
+        orig_ws = bff_server.PUBLIC_GEMINI_WS
+        async with TestServer(up_app) as up_srv, TestServer(tts_app) as tts_srv:
+            bff_server.GEMINI_API_KEY = "dummy-test-key"
+            bff_server.PUBLIC_GEMINI_HTTP = str(up_srv.make_url("/models"))
+            bff_server.PUBLIC_GEMINI_INTERACTIONS = str(tts_srv.make_url("/interactions"))
+            bff_server.PUBLIC_GEMINI_WS = str(up_srv.make_url("/ws")).replace("http://", "ws://")
+            try:
+                bff_server._RATE_WINDOW.clear()
+                for payload in (
+                    {"prompt": "hi", "history": 123},
+                    {"prompt": "hi", "history": "abc"},
+                    {"prompt": "hi", "imagesBase64": 123},
+                    {"prompt": "hi", "history": [None]},
+                    {"prompt": "hi", "history": [{"role": "user", "parts": 123}]},
+                    {"prompt": "hi", "history": [{"role": "user", "parts": {"text": "x"}}]},
+                ):
+                    rs = await client.post("/api/snap", json=payload)
+                    assert rs.status < 500, f"Unexpected 5xx ({rs.status}) on /api/snap payload {payload}"
+
+                upstream_state["snap"] = {"candidates": [{"content": "not-a-dict"}]}
+                rs_bad_up = await client.post("/api/snap", json={"prompt": "hi"})
+                assert rs_bad_up.status in (200, 502), f"Unexpected {rs_bad_up.status} on non-dict upstream content"
+
+                upstream_state["tts"] = {"steps": [None]}
+                rt_bad1 = await client.post("/api/tts", json={"text": "hello"})
+                assert rt_bad1.status == 502, f"Expected 502 on null TTS step, got {rt_bad1.status}"
+
+                upstream_state["tts"] = {"steps": [{"type": "model_output", "content": [None]}]}
+                rt_bad2 = await client.post("/api/tts", json={"text": "hello"})
+                assert rt_bad2.status == 502, f"Expected 502 on null TTS content, got {rt_bad2.status}"
+
+                async with client.ws_connect(
+                    "/ws/live",
+                    headers={"Origin": "http://127.0.0.1:8787"},
+                    protocols=("museum-bff.v1",),
+                ) as ws:
+                    await ws.receive(timeout=3)
+                    assert ws.close_code == 1008, f"Expected propagated WS close code 1008, got {ws.close_code}"
+            finally:
+                bff_server.GEMINI_API_KEY = orig_key
+                bff_server.PUBLIC_GEMINI_HTTP = orig_http
+                bff_server.PUBLIC_GEMINI_INTERACTIONS = orig_inter
+                bff_server.PUBLIC_GEMINI_WS = orig_ws
+                bff_server._RATE_WINDOW.clear()
+
+    print("  [PASS] bff/server.py security: CSP/headers, strict CORS, CSWSH WS Origin guard, traversal blocking, method guard, JSON/upstream/WS-1008/rate-limit guards")
+
+
+async def test_mock_bff_contract():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    async def raw_http(req_bytes: bytes) -> bytes:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(req_bytes)
+        await writer.drain()
+        data = await asyncio.wait_for(reader.read(65536), timeout=3.0)
+        writer.close()
+        await writer.wait_closed()
+        return data
+
+    env = {**os.environ, "MOCK_HOST": "127.0.0.1", "MOCK_PORT": str(port)}
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts" / "mock_bff_server.py")],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ready = False
+        for _ in range(30):
+            try:
+                r = await raw_http(f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
+                if b"200 OK" in r:
+                    ready = True
+                    break
+            except Exception:
+                await asyncio.sleep(0.1)
+        assert ready, "mock_bff_server failed to boot on ephemeral port"
+
+        # RFC 9110: HEAD /api/health MUST send 0-byte body
+        head_resp = await raw_http(f"HEAD /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
+        assert b"200 OK" in head_resp[:30]
+        _, _, head_body = head_resp.partition(b"\r\n\r\n")
+        assert head_body == b"", f"HEAD /api/health leaked {len(head_body)}-byte body"
+
+        # Malformed JSON / wrong field types -> HTTP 400 (never empty TCP drop)
+        for path, raw_body in (
+            ("/api/snap", b"{not-json"),
+            ("/api/snap", b'{"prompt":"hi","imagesBase64":123}'),
+            ("/api/snap", b'{"prompt":"hi","history":123}'),
+            ("/api/sim/fault", b"{not-json"),
+            ("/api/sim/fault", b"[]"),
+        ):
+            req = (
+                f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n"
+            ).encode() + raw_body
+            resp = await raw_http(req)
+            assert b"400 Bad Request" in resp[:35], f"Expected 400 on POST {path} ({raw_body!r}), got {resp[:50]!r}"
+
+        # Sensitive & traversal paths blocked
+        for bad in ("/.git/config", "/bff/server.py", "/%2e%2e/etc/passwd"):
+            rb = await raw_http(f"GET {bad} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
+            assert b"404 Not Found" in rb[:35], f"Expected 404 for {bad}, got {rb[:50]!r}"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+
+    print("  [PASS] mock_bff_server.py contract: RFC 9110 HEAD /api/health, 400 on malformed JSON/types, traversal blocking")
+
+
+def test_frontend_regression_guards():
+    storage_js = (ROOT / "src" / "engine" / "storage.js").read_text(encoding="utf-8")
+    settings_js = (ROOT / "src" / "ui" / "settings-modal.js").read_text(encoding="utf-8")
+    bidi_js = (ROOT / "src" / "engine" / "gemini-bidi.js").read_text(encoding="utf-8")
+    app_js = (ROOT / "src" / "app.js").read_text(encoding="utf-8")
+    walk_js = (ROOT / "src" / "ui" / "walk-stage.js").read_text(encoding="utf-8")
+
+    assert "export function sanitizeBffUrl" in storage_js and "new URL(" in storage_js
+    assert "sanitizeBffUrl(" in settings_js
+    assert "this.micStartPromise = null;" in bidi_js and "this.micStartPromise === startPromise" in bidi_js
+    assert "preferMatchedChatKey: true" in app_js and "this.openArtwork(target)" in app_js
+    assert 'this.walkStage.liveSubtitle = ""' in app_js and 'this.walkStage.liveUserText = ""' in app_js
+    assert "this.openCameraInline({ synthetic: this.cameraSynthetic })" in walk_js
+    print("  [PASS] frontend regression guards: URL sanitizer, legacy offlineLock sync, mic race, API photo nav, Live idle cleanup, camera unlock")
 
 
 def main():
@@ -249,7 +411,9 @@ def main():
     test_museum_packs()
     test_sw_precache()
     test_security_and_hygiene()
+    test_frontend_regression_guards()
     asyncio.run(test_bff_security())
+    asyncio.run(test_mock_bff_contract())
     print("ALL TESTS PASSED!")
 
 

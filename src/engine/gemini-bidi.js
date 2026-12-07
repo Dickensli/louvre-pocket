@@ -408,15 +408,16 @@ export class GeminiBidiEngine extends EventTarget {
     }
     if (this.micStartPromise) {
       const ok = await this.micStartPromise;
-      if (ok) this.setMicMuted(muted);
-      return ok;
+      if (ok && this.micOpen) this.setMicMuted(muted);
+      return ok && this.micOpen;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this.#emit("error", { message: "当前环境不支持麦克风采集，请改用打字拍照提问。" });
       return false;
     }
     const myGen = ++this.micGen;
-    this.micStartPromise = (async () => {
+    let startPromise = null;
+    startPromise = (async () => {
       let localStream = null;
       let localCtx = null;
       try {
@@ -481,10 +482,13 @@ export class GeminiBidiEngine extends EventTarget {
         }
         return false;
       } finally {
-        this.micStartPromise = null;
+        if (this.micStartPromise === startPromise) {
+          this.micStartPromise = null;
+        }
       }
     })();
-    return this.micStartPromise;
+    this.micStartPromise = startPromise;
+    return startPromise;
   }
 
   setMicMuted(muted) {
@@ -508,6 +512,7 @@ export class GeminiBidiEngine extends EventTarget {
 
   stopMic() {
     this.micGen += 1;
+    this.micStartPromise = null;
     this.micMuted = true;
     this.micOpen = false;
     if (this.micSource) {

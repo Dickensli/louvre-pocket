@@ -304,6 +304,7 @@ async def send_http(
         404: "Not Found",
         405: "Method Not Allowed",
         413: "Payload Too Large",
+        500: "Internal Server Error",
     }.get(status, "OK")
     hdrs = {
         "Content-Type": content_type,
@@ -371,11 +372,11 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             await send_http(writer, 204, "text/plain", b"")
             return
 
-        if path == "/api/health":
+        if path == "/api/health" and method in ("GET", "HEAD"):
             mode = STATE["healthMode"]
             if mode == "captive":
                 html = b"<!doctype html><html><body><h1>Louvre_Wifi_Gratuit - Captive Portal Login</h1></body></html>"
-                await send_http(writer, 200, "text/html; charset=utf-8", html)
+                await send_http(writer, 200, "text/html; charset=utf-8", html, head_only=is_head)
                 return
             if mode == "slow":
                 await asyncio.sleep(2.7)
@@ -399,11 +400,24 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                     "lastHandle": STATE["lastHandle"],
                 },
             }
-            await send_http(writer, 200, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
+            await send_http(
+                writer,
+                200,
+                "application/json; charset=utf-8",
+                json.dumps(payload).encode("utf-8"),
+                head_only=is_head,
+            )
             return
 
         if path == "/api/sim/fault" and method == "POST":
-            req_data = json.loads(body.decode("utf-8") or "{}")
+            try:
+                req_data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid JSON"}')
+                return
+            if not isinstance(req_data, dict):
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"JSON body must be an object"}')
+                return
             action = str(req_data.get("action") or "normal")
             if action in ("normal", "slow", "captive"):
                 STATE["healthMode"] = action
@@ -441,14 +455,26 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             if STATE["healthMode"] == "captive":
                 await send_http(writer, 200, "text/html; charset=utf-8", b"<html><body>Louvre Wi-Fi Portal</body></html>")
                 return
-            req_data = json.loads(body.decode("utf-8") or "{}")
+            try:
+                req_data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid JSON"}')
+                return
             if not isinstance(req_data, dict):
-                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid JSON object"}')
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"JSON body must be an object"}')
+                return
+            raw_imgs = req_data.get("imagesBase64")
+            if raw_imgs is not None and not isinstance(raw_imgs, list):
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"imagesBase64 must be a list"}')
+                return
+            raw_hist = req_data.get("history")
+            if raw_hist is not None and not isinstance(raw_hist, list):
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"history must be a list"}')
                 return
             prompt = str(req_data.get("prompt") or "")
-            imgs = [str(x) for x in (req_data.get("imagesBase64") or []) if x]
+            imgs = [str(x) for x in (raw_imgs or []) if x]
             img_b64 = str(req_data.get("imageBase64") or (imgs[0] if imgs else ""))
-            hist_len = len(req_data.get("history") or [])
+            hist_len = len(raw_hist or [])
             kb = round(len(img_b64) * 3 / 4 / 1024, 1) if img_b64 else 0
             room_ctx = extract_context_headline(req_data.get("systemInstruction") or f"Room {req_data.get('room', '')}")
             ans = build_curator_reply(prompt, bool(img_b64), room_ctx, "HYDROGEN")
@@ -475,11 +501,29 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             if STATE["healthMode"] == "captive":
                 await send_http(writer, 200, "text/html; charset=utf-8", b"<html><body>Louvre Wi-Fi Portal</body></html>")
                 return
+            if body:
+                try:
+                    req_data = json.loads(body.decode("utf-8"))
+                except Exception:
+                    await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid JSON"}')
+                    return
+                if not isinstance(req_data, dict):
+                    await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"JSON body must be an object"}')
+                    return
             wav = synth_wav24k(duration_s=0.55, freq=493.88)
             await send_http(writer, 200, "audio/wav", wav)
             return
 
         if path == "/api/voices" and method == "POST":
+            if body:
+                try:
+                    req_data = json.loads(body.decode("utf-8"))
+                except Exception:
+                    await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid JSON"}')
+                    return
+                if not isinstance(req_data, dict):
+                    await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"JSON body must be an object"}')
+                    return
             payload = {
                 "id": "voice_mock_replicated_demo",
                 "type": "replicated",
@@ -494,8 +538,13 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             )
             return
 
+        if method not in ("GET", "HEAD"):
+            await send_http(writer, 405, "application/json; charset=utf-8", b'{"ok":false,"error":"Method not allowed"}')
+            return
+
         # Serve static PWA files strictly from allowlisted web assets (blocks dotfiles, .git, bff/, scripts/)
-        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        clean_path = urllib.parse.unquote(path).lstrip("/")
+        rel = "index.html" if not clean_path else clean_path
         parts = Path(rel).parts
         allowed_files = {"index.html", "manifest.webmanifest", "sw.js"}
         allowed_dirs = {"src", "assets", "museums"}
@@ -508,7 +557,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             or not str(target).startswith(str(ROOT.resolve()) + os.sep)
             or not target.is_file()
         ):
-            await send_http(writer, 404, "text/plain", b"Not Found")
+            await send_http(writer, 404, "text/plain", b"Not Found", head_only=is_head)
             return
         mime, _ = mimetypes.guess_type(str(target))
         if target.suffix == ".webmanifest":
@@ -527,7 +576,10 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             head_only=is_head,
         )
     except Exception:
-        pass
+        try:
+            await send_http(writer, 500, "application/json; charset=utf-8", b'{"ok":false,"error":"Internal mock server error"}')
+        except Exception:
+            pass
     finally:
         try:
             writer.close()

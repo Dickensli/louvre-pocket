@@ -82,6 +82,23 @@ export function clearRuntimeSecrets() {
 
 window.addEventListener("pagehide", clearRuntimeSecrets);
 
+export function sanitizeBffUrl(raw, fallback = "http://127.0.0.1:8787") {
+  const str = String(raw || "").trim();
+  if (!str || /\s/.test(str)) return fallback;
+  try {
+    const parsed = new URL(str);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return fallback;
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return fallback;
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+  } catch (_err) {
+    return fallback;
+  }
+}
+
 export function loadPrefs() {
   try {
     let raw = window.localStorage.getItem(PREF_KEY);
@@ -118,6 +135,16 @@ export function loadPrefs() {
     if (!["local", "api"].includes(merged.execMode)) {
       merged.execMode = "api";
     }
+    // Keep legacy offlineLock and unified execMode strictly synchronized (fail-closed to local)
+    merged.offlineLock = Boolean(merged.offlineLock);
+    if (parsed.execMode === undefined) {
+      merged.execMode = merged.offlineLock ? "local" : "api";
+    } else if (merged.offlineLock) {
+      merged.execMode = "local";
+    } else if (merged.execMode === "local") {
+      merged.offlineLock = true;
+    }
+    merged.bffUrl = sanitizeBffUrl(merged.bffUrl, DEFAULT_PREFS.bffUrl);
     return merged;
   } catch (_err) {
     return { ...DEFAULT_PREFS, lastRoomByMuseum: {} };
@@ -134,6 +161,16 @@ export function savePrefs(partial) {
       ...(partial.lastRoomByMuseum || {}),
     },
   };
+  if (partial.execMode === "local" && partial.offlineLock === undefined) {
+    next.offlineLock = true;
+  } else if (partial.execMode === "api" && partial.offlineLock === undefined) {
+    next.offlineLock = false;
+  } else if (partial.offlineLock === true && partial.execMode === undefined) {
+    next.execMode = "local";
+  } else if (partial.offlineLock === false && partial.execMode === undefined) {
+    next.execMode = "api";
+  }
+  next.bffUrl = sanitizeBffUrl(next.bffUrl, DEFAULT_PREFS.bffUrl);
   delete next.apiKey;
   delete next.token;
   try {

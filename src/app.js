@@ -346,7 +346,8 @@ class MuseumApp {
 
     // Top-level 1-tap toggle: Local (on-device vision + offline search) <-> API (Gemini 4 vision + chat + live)
     document.getElementById("btn-mode-pill").addEventListener("click", () => {
-      const next = this.prefs.execMode === "local" ? "api" : "local";
+      const isLocal = this.prefs.execMode === "local" || Boolean(this.prefs.offlineLock);
+      const next = isLocal ? "api" : "local";
       this.updatePrefs({ execMode: next, offlineLock: next === "local" });
       showToast(
         next === "local"
@@ -461,12 +462,26 @@ class MuseumApp {
     });
 
     this.live.addEventListener("state", (ev) => {
-      if (ev.detail.state === "idle" && this.walkStage?.liveActive) {
-        this.walkStage.liveActive = false;
-        this.walkStage.micActive = false;
-        this.walkStage.thinkingActive = false;
-        this.walkStage.renderDock();
-        this.walkStage.renderChatSheet();
+      if (ev.detail.state === "idle") {
+        this.lastUserQuestion = "";
+        this.userTurnLogged = false;
+        if (this.walkStage) {
+          const hadLiveUi =
+            this.walkStage.liveActive ||
+            this.walkStage.micActive ||
+            this.walkStage.thinkingActive ||
+            Boolean(this.walkStage.liveSubtitle) ||
+            Boolean(this.walkStage.liveUserText);
+          this.walkStage.liveActive = false;
+          this.walkStage.micActive = false;
+          this.walkStage.thinkingActive = false;
+          this.walkStage.liveSubtitle = "";
+          this.walkStage.liveUserText = "";
+          if (hadLiveUi) {
+            this.walkStage.renderDock();
+            this.walkStage.renderChatSheet();
+          }
+        }
         return;
       }
       if (this.walkStage.liveActive) {
@@ -933,13 +948,18 @@ class MuseumApp {
       this.prefs.langMode === "en"
         ? `Identify which ${this.museum?.nameEn || "museum"} artwork in this gallery is shown in this photo, and point out 2 visual details I should look at right now.`
         : "请对照本厅展品目录，识别照片里是哪一件作品，并告诉我最值得用肉眼看的两处细节。";
-    const res = await this.askTypedWithPhoto(question, jpegBase64, art);
+    const res = await this.askTypedWithPhoto(question, jpegBase64, art, { preferMatchedChatKey: true });
     if ((this.museum?.id || "") !== opMuseumId) {
       return { ok: false, error: "已切换博物馆，取消本次识图" };
     }
     if (res.ok && res.matchedArtworkId) {
-      const target = this.catalog.getMasterpieceById(res.matchedArtworkId);
-      return { ...res, autoNavigatedArtwork: target || null };
+      const target = res.matchedArtwork || this.catalog.getMasterpieceById(res.matchedArtworkId);
+      if (target) {
+        if (target.id !== art?.id) {
+          this.openArtwork(target);
+        }
+        return { ...res, autoNavigatedArtwork: target };
+      }
     }
     return res;
   }
@@ -1044,7 +1064,7 @@ class MuseumApp {
     return { ok: true, answer: reply };
   }
 
-  async askTypedWithPhoto(question, photoB64 = "", artwork = null) {
+  async askTypedWithPhoto(question, photoB64 = "", artwork = null, { preferMatchedChatKey = false } = {}) {
     const opMuseumId = this.museum?.id || "";
     const room = this.positioning.getRoom();
     const art = artwork || this.walkStage.getActiveArtwork() || this.currentArtwork;
@@ -1074,19 +1094,25 @@ class MuseumApp {
     }
 
     if (res.ok) {
-      this.appendArtworkChat(chatKey, {
+      const matchedArt = res.matchedArtworkId
+        ? this.catalog.getMasterpieceById(res.matchedArtworkId)
+        : null;
+      const destChatKey = preferMatchedChatKey && matchedArt?.id ? matchedArt.id : chatKey;
+      const destArt = preferMatchedChatKey && matchedArt ? matchedArt : art;
+      this.appendArtworkChat(destChatKey, {
         role: "user",
         text: userText,
         hasImage: Boolean(photoB64),
         source: "api",
       });
-      this.appendArtworkChat(chatKey, {
+      this.appendArtworkChat(destChatKey, {
         role: "model",
         text: res.answer,
         source: "api",
         matchedArtworkId: res.matchedArtworkId || "",
       });
-      this.#logQa(userText, res.answer, art);
+      this.#logQa(userText, res.answer, destArt);
+      return { ...res, matchedArtwork: matchedArt };
     }
     return res;
   }
