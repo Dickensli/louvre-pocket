@@ -318,8 +318,9 @@ export function openSettingsModal(modalRoot, ctx) {
       }
       const prevPrefs = ctx.getPrefs();
       const rawBff = bffUrlInput.value.trim();
-      const safeBffUrl = sanitizeBffUrl(rawBff || "http://127.0.0.1:8787", "http://127.0.0.1:8787");
-      if (rawBff && rawBff.replace(/\/+$/, "") !== safeBffUrl) {
+      const validatedBff = rawBff ? sanitizeBffUrl(rawBff, "") : "http://127.0.0.1:8787";
+      const safeBffUrl = validatedBff || "http://127.0.0.1:8787";
+      if (rawBff && !validatedBff) {
         showToast("BFF 地址格式无效（需合法 http(s):// 且不含空格/参数），已回退默认地址", 3200);
       }
       ctx.updatePrefs({

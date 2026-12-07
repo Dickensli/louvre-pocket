@@ -206,10 +206,19 @@ async def test_bff_security():
         r_bad_cors = await client.get("/api/health", headers={"Origin": "https://evil.example.com"})
         assert "Access-Control-Allow-Origin" not in r_bad_cors.headers
 
-        # 3. Path traversal & sensitive files strictly blocked
-        for bad_path in ["/.git/config", "/bff/server.py", "/scripts/mock_bff_server.py", "/../etc/passwd", "/.gitignore"]:
+        # 3. Path traversal, sensitive files, null-byte & overlong paths strictly blocked (404, never 500)
+        for bad_path in [
+            "/.git/config",
+            "/bff/server.py",
+            "/scripts/mock_bff_server.py",
+            "/../etc/passwd",
+            "/.gitignore",
+            "/src/app.js%00.png",
+            "/museums/louvre/data/rooms.json%00",
+            "/src/" + ("a" * 300) + ".js",
+        ]:
             rb = await client.get(bad_path)
-            assert rb.status == 404, f"Expected 404 for {bad_path}, got {rb.status}"
+            assert rb.status == 404, f"Expected 404 for {bad_path[:48]}, got {rb.status}"
 
         # 4. Disallowed HTTP methods -> 405
         rm = await client.put("/api/health")
@@ -305,6 +314,37 @@ async def test_bff_security():
                 rt_bad2 = await client.post("/api/tts", json={"text": "hello"})
                 assert rt_bad2.status == 502, f"Expected 502 on null TTS content, got {rt_bad2.status}"
 
+                # Cross-site simple-POST CSRF (disallowed Origin or non-JSON Content-Type) strictly rejected
+                for ep, raw_body in (
+                    ("/api/snap", '{"prompt":"hi"}'),
+                    ("/api/tts", '{"text":"hello"}'),
+                    ("/api/voices", '{"voice":{}}'),
+                ):
+                    r_csrf = await client.post(
+                        ep,
+                        data=raw_body,
+                        headers={"Origin": "https://evil.example.com", "Content-Type": "text/plain"},
+                    )
+                    assert r_csrf.status == 403, f"Expected 403 on cross-site POST {ep}, got {r_csrf.status}"
+                    r_ct = await client.post(ep, data=raw_body, headers={"Content-Type": "text/plain"})
+                    assert r_ct.status == 415, f"Expected 415 on text/plain POST {ep}, got {r_ct.status}"
+
+                # /api/tts must block non-audio upstream MIME (text/html) & CRLF header injection
+                for bad_mime in ("text/html", "audio/wav\r\nX-Injected: 1", "notamime"):
+                    upstream_state["tts"] = {
+                        "steps": [{
+                            "type": "model_output",
+                            "content": [{
+                                "type": "audio",
+                                "data": base64.b64encode(b"not-riff-bytes").decode("ascii"),
+                                "mime_type": bad_mime,
+                            }],
+                        }]
+                    }
+                    rt_mime = await client.post("/api/tts", json={"text": "hello"})
+                    assert rt_mime.status == 502, f"Expected 502 on unsafe TTS mime {bad_mime!r}, got {rt_mime.status}"
+                    assert "X-Injected" not in rt_mime.headers
+
                 async with client.ws_connect(
                     "/ws/live",
                     headers={"Origin": "http://127.0.0.1:8787"},
@@ -376,10 +416,28 @@ async def test_mock_bff_contract():
             resp = await raw_http(req)
             assert b"400 Bad Request" in resp[:35], f"Expected 400 on POST {path} ({raw_body!r}), got {resp[:50]!r}"
 
-        # Sensitive & traversal paths blocked
-        for bad in ("/.git/config", "/bff/server.py", "/%2e%2e/etc/passwd"):
+        # Sensitive, traversal, null-byte & overlong paths blocked with 404 (never 500)
+        for bad in ("/.git/config", "/bff/server.py", "/%2e%2e/etc/passwd", "/src/app.js%00.png", "/src/" + ("a" * 300) + ".js"):
             rb = await raw_http(f"GET {bad} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
-            assert b"404 Not Found" in rb[:35], f"Expected 404 for {bad}, got {rb[:50]!r}"
+            assert b"404 Not Found" in rb[:35], f"Expected 404 for {bad[:48]}, got {rb[:50]!r}"
+
+        # Malformed JSON WS frames must not crash /ws/live
+        try:
+            from aiohttp import ClientSession, WSMsgType
+            async with ClientSession() as sess:
+                for bad_frame in ("null", "[]", '{"setup": null}', '{"clientContent": {"turns": [null]}}'):
+                    async with sess.ws_connect(
+                        f"ws://127.0.0.1:{port}/ws/live",
+                        headers={"Origin": f"http://127.0.0.1:{port}"},
+                    ) as ws:
+                        await ws.send_str(bad_frame)
+                        await ws.send_str(json.dumps({"setup": {"model": "models/gemini-4-live"}}))
+                        m = await asyncio.wait_for(ws.receive(), timeout=2.0)
+                        assert m.type == WSMsgType.TEXT and "setupComplete" in m.data, (
+                            f"mock_bff WS failed after {bad_frame}: {m.type} {m.data!r}"
+                        )
+        except ImportError:
+            pass
     finally:
         proc.terminate()
         try:
@@ -396,14 +454,22 @@ def test_frontend_regression_guards():
     bidi_js = (ROOT / "src" / "engine" / "gemini-bidi.js").read_text(encoding="utf-8")
     app_js = (ROOT / "src" / "app.js").read_text(encoding="utf-8")
     walk_js = (ROOT / "src" / "ui" / "walk-stage.js").read_text(encoding="utf-8")
+    locator_js = (ROOT / "src" / "ui" / "locator-drawer.js").read_text(encoding="utf-8")
+    map_js = (ROOT / "src" / "ui" / "map-view.js").read_text(encoding="utf-8")
 
     assert "export function sanitizeBffUrl" in storage_js and "new URL(" in storage_js
-    assert "sanitizeBffUrl(" in settings_js
+    assert 'sanitizeBffUrl(rawBff, "")' in settings_js
     assert "this.micStartPromise = null;" in bidi_js and "this.micStartPromise === startPromise" in bidi_js
+    assert "this.setupCompleted = false;" in bidi_js and "if (code === 1000)" in bidi_js
     assert "preferMatchedChatKey: true" in app_js and "this.openArtwork(target)" in app_js
     assert 'this.walkStage.liveSubtitle = ""' in app_js and 'this.walkStage.liveUserText = ""' in app_js
+    assert "this.audioPlayer.loading" in app_js
     assert "this.openCameraInline({ synthetic: this.cameraSynthetic })" in walk_js
-    print("  [PASS] frontend regression guards: URL sanitizer, legacy offlineLock sync, mic race, API photo nav, Live idle cleanup, camera unlock")
+    assert "if (this.asrRec !== rec) return;" in walk_js
+    assert 'this.inRoomFilter = "";' in walk_js and "this.ctx.live.disconnect();" in walk_js
+    assert "const mySearch = ++searchEpoch;" in locator_js and 'searchResults = { masterpieces: [], catalog: [] };' in locator_js
+    assert "svgTextCache.delete(targetKey);" in map_js and 'ct.includes("text/html")' in map_js
+    print("  [PASS] frontend regression guards: URL sanitizer, legacy offlineLock sync, mic/ASR/Live/TTS races, locator swap, in-room filter & SVG cache")
 
 
 def main():

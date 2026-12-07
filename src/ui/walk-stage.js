@@ -92,6 +92,7 @@ export class WalkStageView {
 
   selectArtwork(artId) {
     this.selectedArtworkId = artId;
+    this.inRoomFilter = "";
     this.highlightedCatalogArk = "";
     this.focusedCatalogItem = null;
     this.activeTier = "hook";
@@ -104,6 +105,7 @@ export class WalkStageView {
   }
 
   focusCatalogEntry(itemOrArk) {
+    this.inRoomFilter = "";
     if (itemOrArk && typeof itemOrArk === "object") {
       const room = this.ctx.positioning.getRoom();
       const normalized = {
@@ -147,15 +149,16 @@ export class WalkStageView {
   }
 
   #stopAsrIfActive() {
-    if (this.asrRec) {
+    const rec = this.asrRec;
+    this.asrRec = null;
+    this.asrListening = false;
+    if (rec) {
       try {
-        this.asrRec.abort ? this.asrRec.abort() : this.asrRec.stop();
+        rec.abort ? rec.abort() : rec.stop();
       } catch (_e) {
         // Ignore
       }
-      this.asrRec = null;
     }
-    this.asrListening = false;
   }
 
   resetForMuseum() {
@@ -277,11 +280,12 @@ export class WalkStageView {
       roomArtworks: peers,
     });
     if (myEpoch !== this.liveEpoch || !this.liveActive) {
-      if (ok) this.ctx.live.disconnect();
+      this.ctx.live.disconnect();
       return false;
     }
     if (!ok) {
       this.liveActive = false;
+      this.ctx.live.disconnect();
       this.renderChatSheet();
       this.renderDock();
       return false;
@@ -409,8 +413,15 @@ export class WalkStageView {
             : `在 ${room.room} 室输序号/画名/馆藏号，或左右滑卡片`,
       });
       filterInput.addEventListener("input", () => {
+        const prevSelectedId = this.selectedArtworkId;
         this.inRoomFilter = filterInput.value;
         this.#renderArtworkSection(artSectionHost, room, allRoomArts, langMode, isClosed);
+        if (this.selectedArtworkId !== prevSelectedId) {
+          this.liveSubtitle = "";
+          this.liveUserText = "";
+          this.renderChatSheet();
+          this.renderDock();
+        }
       });
       roomChildren.push(el("div", { class: "inroom-filter-row" }, [filterInput]));
     }
@@ -1578,12 +1589,14 @@ export class WalkStageView {
 
   #toggleAsrDictation() {
     if (this.asrListening && this.asrRec) {
+      const oldRec = this.asrRec;
+      this.asrRec = null;
+      this.asrListening = false;
       try {
-        this.asrRec.stop();
+        oldRec.stop();
       } catch (_e) {
         // Ignore
       }
-      this.asrListening = false;
       this.renderDock();
       return;
     }
@@ -1592,13 +1605,16 @@ export class WalkStageView {
       showToast("当前浏览器不支持语音转文字，可直接打字或开启右侧 Live", 3200);
       return;
     }
+    this.#stopAsrIfActive();
+    let rec = null;
     try {
-      const rec = new SR();
+      rec = new SR();
       rec.lang = this.ctx.getPrefs().langMode === "en" ? "en-US" : "zh-CN";
       rec.interimResults = true;
       rec.continuous = false;
       const baseDraft = this.composerDraft ? `${this.composerDraft} ` : "";
       rec.onresult = (ev) => {
+        if (this.asrRec !== rec) return;
         let transcript = "";
         for (let i = 0; i < ev.results.length; i += 1) {
           transcript += ev.results[i][0]?.transcript || "";
@@ -1608,10 +1624,14 @@ export class WalkStageView {
         if (inputEl) inputEl.value = this.composerDraft;
       };
       rec.onerror = () => {
+        if (this.asrRec !== rec) return;
+        this.asrRec = null;
         this.asrListening = false;
         this.renderDock();
       };
       rec.onend = () => {
+        if (this.asrRec !== rec) return;
+        this.asrRec = null;
         this.asrListening = false;
         this.renderDock();
       };
@@ -1620,6 +1640,9 @@ export class WalkStageView {
       this.renderDock();
       rec.start();
     } catch (_err) {
+      if (this.asrRec === rec) {
+        this.asrRec = null;
+      }
       this.asrListening = false;
       showToast("无法启动语音输入，请检查麦克风权限");
       this.renderDock();

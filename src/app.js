@@ -517,13 +517,13 @@ class MuseumApp {
     });
 
     this.live.addEventListener("model_audio", () => {
-      if (this.audioPlayer.playing || this.audioPlayer.paused) {
+      if (this.audioPlayer.playing || this.audioPlayer.paused || this.audioPlayer.loading) {
         this.audioPlayer.stop();
       }
     });
 
     this.live.addEventListener("model_transcript", (ev) => {
-      if (this.audioPlayer.playing || this.audioPlayer.paused) {
+      if (this.audioPlayer.playing || this.audioPlayer.paused || this.audioPlayer.loading) {
         this.audioPlayer.stop();
       }
       this.walkStage.setLiveSubtitle(ev.detail.full);

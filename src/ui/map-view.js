@@ -22,9 +22,21 @@ function fetchSvgTextCached(museumConfig, level) {
     const relPath = levelEntry?.svg || `maps/niveau${lvl}.svg`;
     const url = resolveMuseumPath(museumConfig, relPath);
     pending = fetch(url)
-      .then((resp) => (resp.ok ? resp.text() : null))
+      .then(async (resp) => {
+        if (!resp.ok) return null;
+        const ct = (resp.headers.get("content-type") || "").toLowerCase();
+        if (ct.includes("text/html")) return null;
+        const text = await resp.text();
+        if (!text || !/<svg[\s>]/i.test(text)) return null;
+        return text;
+      })
       .catch(() => null);
     svgTextCache.set(cacheKey, pending);
+    pending.then((val) => {
+      if (!val && svgTextCache.get(cacheKey) === pending) {
+        svgTextCache.delete(cacheKey);
+      }
+    });
   }
   return pending;
 }
@@ -215,7 +227,10 @@ export class MuseumMapWidget {
       if (this.currentLevel !== reqLevel || this.ctx.museum?.id !== museumId) return;
 
       const parsed = parseSanitizedSvg(rawSvg);
-      if (!parsed) return;
+      if (!parsed) {
+        svgTextCache.delete(targetKey);
+        return;
+      }
       const svgClass = museumCfg?.mapConfig?.svgClass || "louvre-svg";
       const labelLayerId = museumCfg?.mapConfig?.labelLayerId || "museum-injected-labels";
       const minLabelSize = Number(museumCfg?.mapConfig?.minLabelSize) || 5;

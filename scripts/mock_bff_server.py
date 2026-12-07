@@ -116,17 +116,19 @@ async def ws_read_frame(reader: asyncio.StreamReader):
     """Reads a single RFC6455 client-to-server WebSocket frame."""
     try:
         b1, b2 = await reader.readexactly(2)
-    except asyncio.IncompleteReadError:
+        opcode = b1 & 0x0F
+        masked = (b2 & 0x80) != 0
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", await reader.readexactly(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", await reader.readexactly(8))[0]
+        if length > 2 * 1024 * 1024:
+            return None, None
+        mask = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
+        raw = await reader.readexactly(length) if length else b""
+    except (asyncio.IncompleteReadError, ConnectionError):
         return None, None
-    opcode = b1 & 0x0F
-    masked = (b2 & 0x80) != 0
-    length = b2 & 0x7F
-    if length == 126:
-        length = struct.unpack("!H", await reader.readexactly(2))[0]
-    elif length == 127:
-        length = struct.unpack("!Q", await reader.readexactly(8))[0]
-    mask = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
-    raw = await reader.readexactly(length) if length else b""
     if masked:
         raw = bytes(raw[i] ^ mask[i % 4] for i in range(length))
     return opcode, raw
@@ -233,18 +235,30 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                 msg = json.loads(raw.decode("utf-8"))
             except Exception:
                 continue
+            if not isinstance(msg, dict):
+                continue
 
             if "setup" in msg:
-                setup = msg["setup"]
+                setup = msg.get("setup")
+                if not isinstance(setup, dict):
+                    continue
                 STATE["lastModel"] = str(setup.get("model") or "")
-                gen_cfg = setup.get("generationConfig") or {}
-                session_thinking = str((gen_cfg.get("thinkingConfig") or {}).get("thinkingLevel") or "MINIMAL")
+                gen_cfg = setup.get("generationConfig")
+                if not isinstance(gen_cfg, dict):
+                    gen_cfg = {}
+                think_cfg = gen_cfg.get("thinkingConfig")
+                if not isinstance(think_cfg, dict):
+                    think_cfg = {}
+                session_thinking = str(think_cfg.get("thinkingLevel") or "MINIMAL")
                 STATE["lastThinkingLevel"] = session_thinking
-                prev_handle = (setup.get("sessionResumption") or {}).get("handle")
+                res_cfg = setup.get("sessionResumption")
+                prev_handle = res_cfg.get("handle") if isinstance(res_cfg, dict) else None
                 if prev_handle:
                     STATE["resumedSessions"] += 1
-                sys_parts = (setup.get("systemInstruction") or {}).get("parts") or [{}]
-                STATE["lastRoomContext"] = extract_context_headline(sys_parts[0].get("text", ""))
+                si_obj = setup.get("systemInstruction")
+                sys_parts = si_obj.get("parts") if isinstance(si_obj, dict) else None
+                first_part = sys_parts[0] if isinstance(sys_parts, list) and sys_parts and isinstance(sys_parts[0], dict) else {}
+                STATE["lastRoomContext"] = extract_context_headline(first_part.get("text", ""))
                 STATE["lastHandle"] = handle
                 await ws_send_json(writer, {"setupComplete": {}})
                 await ws_send_json(
@@ -254,14 +268,20 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                 continue
 
             if "contextUpdate" in msg:
-                cu = msg["contextUpdate"] or {}
-                sys_parts = (cu.get("systemInstruction") or {}).get("parts") or [{}]
+                cu = msg.get("contextUpdate")
+                if not isinstance(cu, dict):
+                    continue
+                si_obj = cu.get("systemInstruction")
+                sys_parts = si_obj.get("parts") if isinstance(si_obj, dict) else None
+                first_part = sys_parts[0] if isinstance(sys_parts, list) and sys_parts and isinstance(sys_parts[0], dict) else {}
                 STATE["contextUpdates"] += 1
-                STATE["lastRoomContext"] = extract_context_headline(sys_parts[0].get("text", ""))
+                STATE["lastRoomContext"] = extract_context_headline(first_part.get("text", ""))
                 continue
 
             if "realtimeInput" in msg:
-                ri = msg["realtimeInput"] or {}
+                ri = msg.get("realtimeInput")
+                if not isinstance(ri, dict):
+                    continue
                 if "video" in ri:
                     STATE["videoFrames"] += 1
                 if "audio" in ri:
@@ -271,11 +291,15 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                 continue
 
             if "clientContent" in msg:
-                cc = msg["clientContent"] or {}
-                turns = cc.get("turns") or []
+                cc = msg.get("clientContent")
+                if not isinstance(cc, dict):
+                    continue
+                turns = cc.get("turns")
                 text = ""
-                if turns and turns[0].get("parts"):
-                    text = str(turns[0]["parts"][0].get("text") or "")
+                if isinstance(turns, list) and turns and isinstance(turns[0], dict):
+                    parts = turns[0].get("parts")
+                    if isinstance(parts, list) and parts and isinstance(parts[0], dict):
+                        text = str(parts[0].get("text") or "")
                 if not cc.get("turnComplete", False):
                     STATE["lastRoomContext"] = text[:72]
                     continue
@@ -371,6 +395,13 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         if method == "OPTIONS":
             await send_http(writer, 204, "text/plain", b"")
             return
+
+        if method == "POST" and path.startswith("/api/") and "origin" in headers:
+            req_origin = headers.get("origin", "").strip()
+            allowed_post_origins = {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
+            if req_origin not in allowed_post_origins:
+                await send_http(writer, 403, "application/json; charset=utf-8", b'{"ok":false,"error":"Disallowed Origin"}')
+                return
 
         if path == "/api/health" and method in ("GET", "HEAD"):
             mode = STATE["healthMode"]
@@ -543,20 +574,34 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             return
 
         # Serve static PWA files strictly from allowlisted web assets (blocks dotfiles, .git, bff/, scripts/)
+        if "\x00" in path:
+            await send_http(writer, 404, "text/plain", b"Not Found", head_only=is_head)
+            return
         clean_path = urllib.parse.unquote(path).lstrip("/")
+        if "\x00" in clean_path or "\\" in clean_path or len(clean_path) > 1024:
+            await send_http(writer, 404, "text/plain", b"Not Found", head_only=is_head)
+            return
         rel = "index.html" if not clean_path else clean_path
         parts = Path(rel).parts
         allowed_files = {"index.html", "manifest.webmanifest", "sw.js"}
         allowed_dirs = {"src", "assets", "museums"}
-        ok_part = bool(parts) and not any(p in ("..", ".", "") or p.startswith(".") for p in parts)
+        ok_part = bool(parts) and not any(
+            p in ("..", ".", "")
+            or p.startswith(".")
+            or len(p.encode("utf-8", errors="ignore")) > 255
+            for p in parts
+        )
         if ok_part:
             ok_part = (parts[0] in allowed_files) if len(parts) == 1 else (parts[0] in allowed_dirs)
-        target = (ROOT / rel).resolve() if ok_part else None
-        if (
-            not target
-            or not str(target).startswith(str(ROOT.resolve()) + os.sep)
-            or not target.is_file()
-        ):
+        target = None
+        if ok_part:
+            try:
+                cand = (ROOT / rel).resolve()
+                if str(cand).startswith(str(ROOT.resolve()) + os.sep) and cand.is_file():
+                    target = cand
+            except (ValueError, OSError):
+                target = None
+        if not target:
             await send_http(writer, 404, "text/plain", b"Not Found", head_only=is_head)
             return
         mime, _ = mimetypes.guess_type(str(target))

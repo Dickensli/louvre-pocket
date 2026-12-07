@@ -65,6 +65,17 @@ ALLOWED_ORIGINS = {
 PUBLIC_STATIC_FILES = {"index.html", "manifest.webmanifest", "sw.js"}
 PUBLIC_STATIC_DIRS = {"src", "assets", "museums"}
 ALLOWED_WS_SUBPROTOCOLS = {"museum-bff.v1", "louvre-bff.v1", "orsay-bff.v1"}
+SAFE_TTS_AUDIO_MIMES = frozenset({
+    "audio/wav",
+    "audio/x-wav",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/ogg",
+    "audio/webm",
+    "audio/flac",
+    "audio/mp4",
+    "audio/aac",
+})
 
 CSP_HEADER = (
     "default-src 'self'; "
@@ -100,9 +111,24 @@ def _check_rate_limit(peer: str, bucket: str = "default", limit: int = 30) -> bo
     return True
 
 
+def _is_allowed_origin(request: web.Request, origin: str) -> bool:
+    if not origin:
+        return False
+    if origin in ALLOWED_ORIGINS:
+        return True
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+        if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost"):
+            if origin == f"{request.scheme}://{request.host}":
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _cors_headers(request: web.Request) -> dict[str, str]:
-    origin = request.headers.get("Origin", "")
-    if origin and origin in ALLOWED_ORIGINS:
+    origin = request.headers.get("Origin", "").strip()
+    if _is_allowed_origin(request, origin):
         return {
             "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Headers": "Content-Type, Authorization",
@@ -110,6 +136,26 @@ def _cors_headers(request: web.Request) -> dict[str, str]:
             "Vary": "Origin",
         }
     return {}
+
+
+def _check_post_csrf(request: web.Request, headers: dict[str, str]) -> web.Response | None:
+    if "Origin" in request.headers:
+        origin = request.headers.get("Origin", "").strip()
+        if not _is_allowed_origin(request, origin):
+            return web.json_response({"ok": False, "error": "Disallowed Origin"}, status=403, headers=headers)
+    sec_fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        origin = request.headers.get("Origin", "").strip()
+        if not _is_allowed_origin(request, origin):
+            return web.json_response({"ok": False, "error": "Cross-site POST forbidden"}, status=403, headers=headers)
+    content_type = (request.content_type or "").strip().lower()
+    if content_type != "application/json":
+        return web.json_response(
+            {"ok": False, "error": "Content-Type must be application/json"},
+            status=415,
+            headers=headers,
+        )
+    return None
 
 
 def _is_authorized_http(request: web.Request) -> bool:
@@ -190,6 +236,9 @@ async def handle_health(request: web.Request) -> web.Response:
 
 async def handle_snap(request: web.Request) -> web.Response:
     headers = _cors_headers(request)
+    csrf_err = _check_post_csrf(request, headers)
+    if csrf_err is not None:
+        return csrf_err
     if not _is_authorized_http(request):
         return web.json_response({"ok": False, "error": "Unauthorized"}, status=401, headers=headers)
     if not GEMINI_API_KEY:
@@ -295,6 +344,9 @@ async def handle_snap(request: web.Request) -> web.Response:
 
 async def handle_tts(request: web.Request) -> web.Response:
     headers = _cors_headers(request)
+    csrf_err = _check_post_csrf(request, headers)
+    if csrf_err is not None:
+        return csrf_err
     if not _is_authorized_http(request):
         return web.json_response({"ok": False, "error": "Unauthorized"}, status=401, headers=headers)
     if not GEMINI_API_KEY:
@@ -391,7 +443,7 @@ async def handle_tts(request: web.Request) -> web.Response:
                 except Exception:
                     return web.json_response({"ok": False, "error": "Invalid upstream audio payload"}, status=502, headers=headers)
                 mime_full = str(audio_part.get("mime_type") or audio_part.get("mimeType") or "audio/wav").lower()
-                mime_base = mime_full.split(";", 1)[0].strip() or "audio/wav"
+                mime_base = mime_full.split(";", 1)[0].strip()
                 if raw.startswith(b"RIFF"):
                     return web.Response(body=raw, content_type="audio/wav", headers=headers)
                 if "pcm" in mime_full or "l16" in mime_full:
@@ -399,6 +451,13 @@ async def handle_tts(request: web.Request) -> web.Response:
                     sr = int(rate_m.group(1)) if rate_m else 24000
                     sr = sr if 8000 <= sr <= 48000 else 24000
                     return web.Response(body=_pcm24k_to_wav(raw, sr), content_type="audio/wav", headers=headers)
+                if mime_base not in SAFE_TTS_AUDIO_MIMES:
+                    LOGGER.warning("Blocked unsafe upstream /api/tts mime_type=%r", mime_base[:64])
+                    return web.json_response(
+                        {"ok": False, "error": "Unsupported upstream audio MIME type"},
+                        status=502,
+                        headers=headers,
+                    )
                 return web.Response(body=raw, content_type=mime_base, headers=headers)
     except asyncio.TimeoutError:
         return web.json_response({"ok": False, "error": "Upstream TTS timed out"}, status=504, headers=headers)
@@ -409,6 +468,9 @@ async def handle_tts(request: web.Request) -> web.Response:
 
 async def handle_voices(request: web.Request) -> web.Response:
     headers = _cors_headers(request)
+    csrf_err = _check_post_csrf(request, headers)
+    if csrf_err is not None:
+        return csrf_err
     if not _is_authorized_http(request):
         return web.json_response({"ok": False, "error": "Unauthorized"}, status=401, headers=headers)
     if not GEMINI_API_KEY:
@@ -532,11 +594,23 @@ async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
 
 
 def _resolve_safe_static(rel_path: str) -> Path | None:
+    if "\x00" in rel_path:
+        return None
     clean = urllib.parse.unquote(rel_path).lstrip("/")
+    if "\x00" in clean or "\\" in clean or len(clean) > 1024:
+        return None
     if not clean:
         clean = "index.html"
     parts = Path(clean).parts
-    if not parts or any(p in ("..", ".", "") or p.startswith(".") for p in parts):
+    if (
+        not parts
+        or any(
+            p in ("..", ".", "")
+            or p.startswith(".")
+            or len(p.encode("utf-8", errors="ignore")) > 255
+            for p in parts
+        )
+    ):
         return None
     if len(parts) == 1:
         if parts[0] not in PUBLIC_STATIC_FILES:
@@ -544,12 +618,15 @@ def _resolve_safe_static(rel_path: str) -> Path | None:
     elif parts[0] not in PUBLIC_STATIC_DIRS:
         return None
 
-    candidate = (ROOT / clean).resolve()
-    root_resolved = ROOT.resolve()
-    # Strict trailing-separator boundary check against traversal & prefix bypasses
-    if not str(candidate).startswith(str(root_resolved) + os.sep):
-        return None
-    if not candidate.is_file():
+    try:
+        candidate = (ROOT / clean).resolve()
+        root_resolved = ROOT.resolve()
+        # Strict trailing-separator boundary check against traversal & prefix bypasses
+        if not str(candidate).startswith(str(root_resolved) + os.sep):
+            return None
+        if not candidate.is_file():
+            return None
+    except (ValueError, OSError):
         return None
     return candidate
 

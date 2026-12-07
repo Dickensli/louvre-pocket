@@ -51,6 +51,8 @@ export class GeminiBidiEngine extends EventTarget {
     this.resumptionHandle = null;
     this.isResumable = true;
     this.modelGenerating = false;
+    this.setupCompleted = false;
+    this.preSetupNoticeShown = false;
     this.interactionStatus = "IDLE"; // "IN_PROGRESS" | "IDLE"
     this.pendingGoAway = false;
     this.seamlessRotating = false;
@@ -147,6 +149,8 @@ export class GeminiBidiEngine extends EventTarget {
     this.seamlessRotating = false;
     this.pendingGoAway = false;
     this.modelGenerating = false;
+    this.setupCompleted = false;
+    this.preSetupNoticeShown = false;
     this.interactionStatus = "IDLE";
     this.lastTranscript = "";
     this.lastInputTranscript = "";
@@ -195,8 +199,12 @@ export class GeminiBidiEngine extends EventTarget {
 
     ws.addEventListener("close", (ev) => {
       if (ws !== this.ws) return;
+      const wasSetupCompleted = this.setupCompleted;
+      const noticeAlreadyShown = this.preSetupNoticeShown;
       this.ws = null;
       this.modelGenerating = false;
+      this.setupCompleted = false;
+      this.preSetupNoticeShown = false;
       this.interactionStatus = "IDLE";
       this.pendingGoAway = false;
       this.#resolveConnectWaiters(false);
@@ -216,9 +224,21 @@ export class GeminiBidiEngine extends EventTarget {
       if (code === 1008 || code === 4003) {
         this.stopMic();
         this.flushPlayback();
-        this.#setState("idle", "鉴权被拒或模型名不匹配，请检查设置");
-        this.#emit("error", { message: "Live 鉴权失败或模型配置无效（Code " + code + "）" });
-        this.connectivity.notifyLiveSocketState("fallback_snap", "鉴权失败，已退回打字/离线");
+        this.#setState("idle", "鉴权被拒或实时语音服务未启用，请检查设置");
+        if (!noticeAlreadyShown) {
+          this.#emit("error", { message: "Live 鉴权失败或后端未启用实时语音（Code " + code + "）" });
+        }
+        this.connectivity.notifyLiveSocketState("fallback_snap", "实时语音不可用，已退回打字/离线");
+        return;
+      }
+      if (code === 1000) {
+        this.stopMic();
+        this.flushPlayback();
+        this.#setState("idle", "服务端已结束实时语音连接");
+        if (!wasSetupCompleted && !noticeAlreadyShown) {
+          this.#emit("error", { message: "实时语音服务未就绪，已退回打字/离线模式。" });
+        }
+        this.connectivity.notifyLiveSocketState("fallback_snap", "已退回打字/离线");
         return;
       }
       this.#scheduleReconnect(`连接中断 (Code ${code})`);
@@ -251,6 +271,8 @@ export class GeminiBidiEngine extends EventTarget {
     this.seamlessRotating = false;
     this.pendingGoAway = false;
     this.modelGenerating = false;
+    this.setupCompleted = false;
+    this.preSetupNoticeShown = false;
     this.interactionStatus = "IDLE";
     this.#clearReconnectTimer();
     this.#resolveConnectWaiters(false);
@@ -552,6 +574,7 @@ export class GeminiBidiEngine extends EventTarget {
 
   #handleServerMessage(msg) {
     if (msg.setupComplete !== undefined) {
+      this.setupCompleted = true;
       const level = this.getPrefs().thinkingLevel || "LOW";
       this.#setState("connected", `Gemini 4 Live 已连线 (Thinking: ${level})`);
       this.connectivity.notifyLiveSocketState("connected", "Gemini 4 Live 已连线");
@@ -578,6 +601,28 @@ export class GeminiBidiEngine extends EventTarget {
 
     const sc = msg.serverContent;
     if (!sc) return;
+
+    // Pre-handshake or explicit system notices (e.g., 1P bridge Live unavailable banner)
+    // must be surfaced as a single toast/error and never logged as fake Q&A turns.
+    if (!this.setupCompleted || sc.systemNotice === true) {
+      const noticeParts = [];
+      if (sc.outputTranscription && sc.outputTranscription.text) {
+        noticeParts.push(String(sc.outputTranscription.text));
+      }
+      if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {
+        for (const part of sc.modelTurn.parts) {
+          if (part && part.text && !part.thought) {
+            noticeParts.push(String(part.text));
+          }
+        }
+      }
+      const notice = noticeParts.join("").trim();
+      if (notice && !this.preSetupNoticeShown) {
+        this.preSetupNoticeShown = true;
+        this.#emit("error", { message: notice });
+      }
+      return;
+    }
 
     if (sc.interactionStatus) {
       this.interactionStatus = sc.interactionStatus;

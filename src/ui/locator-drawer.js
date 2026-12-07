@@ -78,7 +78,15 @@ export function openLocatorDrawer(modalRoot, ctx, initialMode = "map") {
                 if (m.id === ctx.museum?.id) return;
                 digits = "";
                 searchQuery = "";
-                await ctx.switchMuseum(m.id);
+                searchResults = { masterpieces: [], catalog: [] };
+                const mySearch = ++searchEpoch;
+                const switched = await ctx.switchMuseum(m.id);
+                if (closed || !switched || mySearch !== searchEpoch) return;
+                if (mode === "search") {
+                  const res = await ctx.catalog.search("", 24);
+                  if (closed || mySearch !== searchEpoch) return;
+                  searchResults = res;
+                }
                 render();
               },
             },
@@ -394,5 +402,15 @@ export function openLocatorDrawer(modalRoot, ctx, initialMode = "map") {
     );
   }
 
-  render();
+  if (mode === "search") {
+    const mySearch = ++searchEpoch;
+    render();
+    ctx.catalog.search(searchQuery, 24).then((res) => {
+      if (closed || mySearch !== searchEpoch) return;
+      searchResults = res;
+      render();
+    });
+  } else {
+    render();
+  }
 }
