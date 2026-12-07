@@ -2,15 +2,17 @@
  * On-Device Offline Visual Artwork Recognizer (Zero Dependencies, <25ms)
  *
  * Matches a captured JPEG camera snapshot or uploaded gallery photo against pre-computed
- * visual fingerprints (`data/visual_fingerprints.json`) of all 180 Louvre masterpieces using:
+ * visual fingerprints (`museums/<id>/data/visual_fingerprints.json`) of the active museum's masterpieces using:
  * 1. Mean-centered RGB spatial grids (8x8 full + 6x6 inner-72% crop — handles warm museum lighting & frames)
  * 2. HSV color-palette histogram intersection (rotation/shift invariant)
  * 3. 64-bit structural gradient dHash (composition & luminance layout)
  * 4. Aspect-ratio compatibility + current-room spatial prior boost
  */
 
-let indexCache = null;
-let indexPromise = null;
+import { resolveMuseumPath } from "../museum-registry.js";
+
+const indexCaches = new Map();
+const indexPromises = new Map();
 
 function b64ToBytes(b64) {
   const bin = atob(b64);
@@ -39,10 +41,12 @@ function popcount64(x) {
   return c;
 }
 
-function loadVisualIndex() {
-  if (indexCache) return Promise.resolve(indexCache);
-  if (!indexPromise) {
-    indexPromise = fetch("./data/visual_fingerprints.json")
+function loadVisualIndex(museumConfig) {
+  const key = museumConfig?.id || "louvre";
+  if (indexCaches.has(key)) return Promise.resolve(indexCaches.get(key));
+  if (!indexPromises.has(key)) {
+    const url = resolveMuseumPath(museumConfig, "data/visual_fingerprints.json");
+    const promise = fetch(url)
       .then((resp) => (resp.ok ? resp.json() : { items: [] }))
       .then((data) => {
         const list = (data.items || []).map((row) => ({
@@ -55,12 +59,16 @@ function loadVisualIndex() {
           dh: hexToBigInt(row.dh),
           dh2: hexToBigInt(row.dh2),
         }));
-        indexCache = list;
+        indexCaches.set(key, list);
         return list;
       })
-      .catch(() => []);
+      .catch(() => {
+        indexPromises.delete(key);
+        return [];
+      });
+    indexPromises.set(key, promise);
   }
-  return indexPromise;
+  return indexPromises.get(key);
 }
 
 function loadBase64Image(jpegBase64) {
@@ -184,7 +192,7 @@ function dhashSim(a, b) {
 }
 
 export async function identifyArtworkLocally(jpegBase64, catalog, currentRoom) {
-  const index = await loadVisualIndex();
+  const index = await loadVisualIndex(catalog?.museumConfig);
   if (!index.length) {
     return {
       ok: false,

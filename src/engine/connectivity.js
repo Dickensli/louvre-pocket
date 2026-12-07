@@ -2,7 +2,7 @@
  * Asymmetric Hysteresis Connectivity Manager (Live <-> Snap <-> Offline)
  *
  * - Never relies on navigator.connection (absent on iOS Safari).
- * - Detects Louvre_Wifi_Gratuit 1-hour captive-portal HTML hijacks by validating
+ * - Detects public museum Wi-Fi captive-portal HTML hijacks by validating
  *   exact JSON {"ok": true} on BFF health endpoints or real API reachability.
  * - Drops cleanly on 2 failures; promotes back to Live only after 2 consecutive
  *   healthy RTT probes to prevent rapid flapping between galleries.
@@ -70,7 +70,7 @@ export class ConnectivityEngine extends EventTarget {
       return this.mode;
     }
     if (!navigator.onLine) {
-      this.#setMode("offline", "当前无网络，使用本地 180 篇故事与官方地图");
+      this.#setMode("offline", "当前无网络，使用本地离线精讲故事与平面图");
       return this.mode;
     }
 

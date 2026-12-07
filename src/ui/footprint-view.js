@@ -1,5 +1,5 @@
 /**
- * Visit Footprint & Live Q&A Journal View (with 1-Click Markdown Export)
+ * Visit Footprint & Live Q&A Journal View (Per-Museum Isolated + 1-Click Markdown Export)
  */
 
 import { clear, el, showToast } from "./dom.js";
@@ -12,6 +12,7 @@ export class FootprintView {
 
   render() {
     clear(this.container);
+    const museum = this.ctx.museum;
     const j = this.ctx.journal;
     const rooms = j.visitedRooms || [];
     const uniqueRooms = Array.from(new Set(rooms));
@@ -22,14 +23,17 @@ export class FootprintView {
 
     this.container.appendChild(
       el("div", { class: "card card-gold" }, [
-        el("div", { class: "section-eyebrow", text: "MY LOUVRE VISIT JOURNAL" }),
+        el("div", {
+          class: "section-eyebrow",
+          text: `${(museum?.nameEn || "MUSEUM").toUpperCase()} VISIT JOURNAL`,
+        }),
         el("h1", {
           class: "serif-title",
           style: { margin: "0 0 6px 0", fontSize: "20px" },
-          text: "我的卢浮宫足迹与问答笔记",
+          text: `我的${museum?.nameZh || "博物馆"}足迹与问答笔记`,
         }),
         el("div", {
-          class: "room-hero-sub",
+          class: "room-bar-sub",
           text: `已走过 ${uniqueRooms.length} 个展厅（共 ${rooms.length} 段轨迹） · 已打卡 ${arts.length} 件名作 · 记录 ${qaLog.length} 条 AI 问答`,
         }),
         el("div", { class: "art-action-row", style: { marginTop: "12px", marginBottom: "0" } }, [
@@ -46,7 +50,6 @@ export class FootprintView {
       ])
     );
 
-    // Visited Rooms chips
     this.container.appendChild(
       el("div", { class: "card" }, [
         el("div", { class: "section-eyebrow", text: "走过的展厅轨迹" }),
@@ -71,7 +74,6 @@ export class FootprintView {
       ])
     );
 
-    // Visited Artworks
     this.container.appendChild(
       el("div", { class: "card" }, [
         el("div", { class: "section-eyebrow", text: "已打卡名作" }),
@@ -85,12 +87,18 @@ export class FootprintView {
                   {
                     class: "search-result-row",
                     type: "button",
-                    onClick: () => this.ctx.openArtwork(art),
+                    onClick: () => {
+                      this.ctx.openArtwork(art);
+                      this.ctx.closeModal();
+                    },
                   },
                   [
                     el("div", {}, [
                       el("div", { style: { fontWeight: "700" }, text: art.titleZh || art.titleEn }),
-                      el("div", { class: "field-hint", text: `${art.artistZh || ""} · Salle ${art.room}` }),
+                      el("div", {
+                        class: "field-hint",
+                        text: `${art.artistZh || ""} · Salle ${art.room}`,
+                      }),
                     ]),
                     el("span", { class: "room-pill-wing", text: "回看" }),
                   ]
@@ -99,12 +107,11 @@ export class FootprintView {
             )
           : el("div", {
               class: "field-hint",
-              text: "在展厅卡片点「+ 标记看过」即可自动沉淀到这里。",
+              text: "在展厅卡片点「+ 打卡」即可自动沉淀到这里。",
             }),
       ])
     );
 
-    // AI Q&A Log
     this.container.appendChild(
       el("div", { class: "card" }, [
         el("div", { class: "section-eyebrow", text: "实时问答记录" }),
@@ -121,25 +128,31 @@ export class FootprintView {
                       style: { fontSize: "12px", color: "#C8A45D", marginBottom: "4px" },
                       text: `${entry.time} · Salle ${entry.room || "?"} ${entry.artwork ? `· ${entry.artwork}` : ""}`,
                     }),
-                    el("div", { style: { fontWeight: "600", marginBottom: "4px" }, text: `Q: ${entry.q}` }),
+                    el("div", {
+                      style: { fontWeight: "600", marginBottom: "4px" },
+                      text: `Q: ${entry.q}`,
+                    }),
                     el("div", { style: { fontSize: "13.5px", color: "#ABA497" }, text: entry.a }),
                   ])
                 )
             )
           : el("div", {
               class: "field-hint",
-              text: "在展厅或 AR 镜头中发出的实时提问和回答会自动记录在此，游览结束后一键导出。",
+              text: "在展厅底部输入栏或 Live 语音中发出的提问和回答会自动记录在此，游览结束后一键导出。",
             }),
       ])
     );
   }
 
   #exportMarkdown() {
+    const museum = this.ctx.museum;
+    const mid = museum?.id || "museum";
+    const mName = museum?.nameZh || "博物馆";
     const j = this.ctx.journal;
     const rooms = j.visitedRooms || [];
     const uniqueRooms = Array.from(new Set(rooms));
     const lines = [
-      "# 我的卢浮宫单人导览游记",
+      `# 我的${mName}单人导览游记（Museum Pocket）`,
       "",
       `- 走过展厅（${uniqueRooms.length} 个不重复展厅，共 ${rooms.length} 段轨迹）：${rooms.map((r) => `Salle ${r}`).join(" → ")}`,
       "",
@@ -156,13 +169,14 @@ export class FootprintView {
       lines.push(`- **答**：${e.a}`, "");
     }
 
+    const filename = `museum-pocket-${mid}-journal.md`;
     const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
-    const a = el("a", { href: url, download: "louvre-visit-journal.md" });
+    const a = el("a", { href: url, download: filename });
     document.body.appendChild(a);
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 2000);
-    showToast("已导出 louvre-visit-journal.md");
+    showToast(`已导出 ${filename}`);
   }
 }

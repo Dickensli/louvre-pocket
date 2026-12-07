@@ -266,7 +266,7 @@ export function openSettingsModal(modalRoot, ctx) {
       apiKeyInput,
       el("div", {
         class: "field-hint",
-        text: "个人手机在卢浮宫使用最稳妥合规：用个人 @gmail.com AI Studio Key（3小时约 $0–$2）。Key 绝不写入 localStorage/Cookie，关页即焚。",
+        text: "个人手机直接使用：在 Google AI Studio 申请免费/个人 Gemini API Key（3 小时游览约 $0–$2）。Key 严格仅存当前标签页 RAM 内存，绝不写入 localStorage/Cookie，关页即焚；公共或多人部署建议切换 BFF 代理模式。",
       }),
     ]);
 
@@ -292,7 +292,7 @@ export function openSettingsModal(modalRoot, ctx) {
     const packStatusEl = el("div", {
       class: "field-hint",
       style: { marginBottom: "8px", color: "#F2EDE4" },
-      text: "点击「核验离线包」检查地图、180 篇双语故事、40 条核心 MP3 与缩略图缓存状态",
+      text: `点击「核验离线包」检查${ctx.museum?.nameZh || "当前馆"}地图、${ctx.catalog.masterpieces.length} 篇双语故事、核心 MP3 与缩略图缓存状态`,
     });
     const prefetchStatusEl = el("div", {
       class: "field-hint hidden",
@@ -323,7 +323,7 @@ export function openSettingsModal(modalRoot, ctx) {
         offlineLock: offlineLockChk.checked,
       });
       if (offlineLockChk.checked) {
-        ctx.live.disconnect();
+        ctx.walkStage?.exitLiveMode();
       }
       ctx.connectivity.probeNow({ manual: true });
       showToast("设置已生效（密钥仅保留在内存）");
@@ -440,7 +440,7 @@ export function openSettingsModal(modalRoot, ctx) {
         customVoiceInput,
         el("div", {
           class: "field-hint",
-          text: "填了 voice_... 后，联网 Gemini 3.8 TTS（180 件作品中英讲解）会自动用你的声音说话！",
+          text: `填了 voice_... 后，联网 Gemini 3.8 TTS（全部 ${ctx.catalog.masterpieces.length} 件中英讲解）会自动用你的声音说话！（Voice Replication 需 Gemini API Tier 3 资格；预置音色 Leda/Kore 等支持所有标准 Key）`,
         }),
       ]),
       el("div", { class: "field-group" }, [
@@ -482,7 +482,7 @@ export function openSettingsModal(modalRoot, ctx) {
       el("div", { class: "field-group" }, [
         el("label", { for: "set-offline-lock", style: { display: "flex", alignItems: "center", fontSize: "13.5px", cursor: "pointer" } }, [
           offlineLockChk,
-          "开启「纯离线省电锁」（不连网，仅用本地 180 篇双语故事 + 40 条 MP3 + 4 层地图）",
+          `开启「纯离线省电锁」（不连网，仅用本地 ${ctx.catalog.masterpieces.length} 篇双语故事 + 离线 MP3 + 平面图）`,
         ]),
       ]),
       el("div", { class: "card", style: { marginTop: "8px", marginBottom: "0" } }, [
@@ -494,7 +494,7 @@ export function openSettingsModal(modalRoot, ctx) {
           el("button", { class: "pill-btn pill-btn-sm pill-btn-gold", type: "button", onClick: prefetchAudio }, [
             `🎧 锁定全部 ${ctx.catalog.masterpieces.filter((m) => m.audioUrl).length} 条离线 MP3`,
           ]),
-          el("button", { class: "pill-btn pill-btn-sm pill-btn-ghost", type: "button", onClick: prefetchThumbs }, ["🖼️ 缓存 180 张缩略图"]),
+          el("button", { class: "pill-btn pill-btn-sm pill-btn-ghost", type: "button", onClick: prefetchThumbs }, [`🖼️ 缓存 ${ctx.catalog.masterpieces.length} 张缩略图`]),
         ]),
       ]),
     ]);
@@ -511,7 +511,7 @@ export function openSettingsModal(modalRoot, ctx) {
             proxyTokenInput.value = "";
             apiKeyInput.placeholder = "粘贴个人 Gemini API Key（仅存当前标签页内存，不写 localStorage）";
             proxyTokenInput.placeholder = "可选：代理访问 Token（仅存内存）";
-            ctx.live.disconnect();
+            ctx.walkStage?.exitLiveMode();
             showToast("已清空内存中的 API Key 与 Token");
           },
         },

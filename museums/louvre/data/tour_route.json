@@ -2,12 +2,12 @@
   "id": "louvre-3h-solo-2026",
   "title": "3小时单人深度动线（防迷路版）",
   "subtitle": "Denon 精华 → Sully 古希腊与古埃及 → Richelieu 巴比伦与拿破仑三世",
-  "dateNote": "适配 2026年12月开放格局 · 周三夜场开到 21:00，从容走完 14:00–17:00 不走回头路",
+  "dateNote": "适配 2026年12月开放格局 · 推荐预留 3 小时（周三/周五晚间开放至 21:00 更从容） 不走回头路",
   "totalMinutes": 180,
   "startClock": "14:00",
   "endClock": "17:00",
   "entryTip": "走 Carrousel du Louvre 地下商场入口（99 rue de Rivoli 倒金字塔旁），避开地面玻璃金字塔冷风长队，安检完直接上扶梯进 Hall Napoléon 拿破仑厅。",
-  "exitTip": "17:00 从金字塔/卡鲁塞尔出馆，步行 5 分钟逛杜乐丽花园圣诞集市，17:45 新桥码头乘塞纳河游船看 18:00 铁塔整点闪灯。",
+  "exitTip": "17:00 从金字塔/卡鲁塞尔出馆，步行 5 分钟逛杜乐丽花园圣诞集市，离馆后可步行前往新桥（Pont Neuf）或塞纳河畔散步。",
   "architectureRules": [
     "Denon（德农馆）与 Richelieu（黎塞留馆）在 0/1/2 层互不相通，跨馆必须经 Sully（叙利馆）中转，或下到 -2 层 Hall Napoléon 换入口。",
     "2 层只有 Sully 和 Richelieu，Denon 没有 2 层展厅。",
@@ -110,7 +110,7 @@
       "clockRange": "15:23–15:36",
       "durationMin": 13,
       "artworkIds": ["cl010065872", "cl010059199", "cl010065757"],
-      "advisory": "Salle Mollien 12/1–12/15 闭馆，计划 12/16 重开。若当天临时延期闭馆，直接从 702 下楼前往第 8 站（403 室）不耽误节奏。",
+      "advisory": "Salle Mollien 12/1–12/15 闭馆，计划 重开。若当天临时延期闭馆，直接从 702 下楼前往第 8 站（403 室）不耽误节奏。",
       "walkingCue": "紧邻 702 红厅往西一步进入 700 室（Salle Mollien）。",
       "earbudTip": "在《梅杜萨之筏》前找一找地平线边缘只有小米粒大的救援船——那是希望还是绝望？"
     },

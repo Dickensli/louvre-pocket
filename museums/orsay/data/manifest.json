@@ -1,0 +1,23 @@
+{
+  "version": "2026.12-v3",
+  "generatedAt": "2026-12-07",
+  "museum": "Musée d'Orsay (40th Anniversary · Winter 2026)",
+  "source": "Wikidata Q23402 + Wikimedia Commons (PD-Art) + Verified Dec 2026 Exhibition & Loan Audit (Tokyo Metropolitan Art Museum PDF / National Gallery London / Musée de l'Orangerie / Grand Palais)",
+  "roomCount": 26,
+  "catalogCount": 5159,
+  "masterpieceCount": 85,
+  "dec2026SpecialCount": 15,
+  "loanedOutCount": 11,
+  "verifyLoanCount": 2,
+  "visualFingerprintCount": 85,
+  "tourStopCount": 9,
+  "bilingual": true,
+  "audioCoreCount": 30,
+  "sha256": {
+    "rooms": "b7372c62417cc92c",
+    "catalog": "ce84b85ccdfe934e",
+    "masterpieces": "9ea5cb877ea296cb",
+    "tour_route": "eb7eff6ea1545f7c",
+    "visual_fingerprints": "3070f9bd75caf310"
+  }
+}

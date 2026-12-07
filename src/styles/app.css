@@ -1,4 +1,4 @@
-/* Unified Single-Stage Walk Mode UI — OLED Museum Obsidian */
+/* Unified Single-Stage Walk Mode UI — OLED Museum Obsidian (Orsay Pocket v3) */
 *,
 *::before,
 *::after {
@@ -70,6 +70,7 @@ button {
   background: var(--bg-card);
   border: 1px solid var(--gold-border);
   min-width: 0;
+  overflow: hidden;
   flex: 1 1 auto;
   max-width: 52%;
   text-align: left;
@@ -95,6 +96,7 @@ button {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  overflow: hidden;
   line-height: 1.15;
 }
 
@@ -104,6 +106,8 @@ button {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .room-pill-name {
@@ -253,7 +257,7 @@ button {
   flex-shrink: 0;
 }
 
-/* Workspace (Single Walk Stage on phone; Dual-pane Synced Map + Walk Stage on unfolded Pixel Fold >= 720px) */
+/* Workspace (Single Walk Stage on phone; Dual-pane Synced Map + Walk Stage on foldables/tablets/desktop >= 720px) */
 .workspace {
   flex: 1;
   min-height: 0;
@@ -1366,7 +1370,13 @@ button {
   z-index: 6;
 }
 
-/* Official SVG darkroom styling (zero inline <style> -> strict CSP clean) */
+/* Unified Multi-Museum SVG Darkroom Styling (Louvre, Orsay & any 3rd Museum Pack — strict CSP clean) */
+.museum-svg path,
+.museum-svg polygon,
+.museum-svg polyline,
+.museum-svg rect,
+.museum-svg line,
+.museum-svg circle,
 .louvre-svg path,
 .louvre-svg polygon,
 .louvre-svg polyline,
@@ -1375,16 +1385,25 @@ button {
 .louvre-svg circle {
   fill: #151B25;
   stroke: #344156;
-  stroke-width: 0.85px;
+  stroke-width: 1px;
 }
 
-.louvre-svg text {
+.museum-svg text,
+.louvre-svg text,
+.orsay-svg text,
+.orsay-svg .map-entry-text,
+.orsay-svg .map-wing-label,
+.orsay-svg .map-sublabel,
+.orsay-svg .map-room-caption {
   fill: #D4B06A;
   font-family: var(--font-sans);
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  pointer-events: none;
 }
 
+.museum-svg #masque,
+.museum-svg #masque *,
+.museum-svg #ailes,
+.museum-svg #ailes *,
 .louvre-svg #masque,
 .louvre-svg #masque *,
 .louvre-svg #ailes,
@@ -1392,51 +1411,143 @@ button {
   pointer-events: none;
 }
 
-.louvre-svg [data-name] {
-  fill: #222C3C;
-  stroke: #495972;
+.orsay-svg .map-seine {
+  fill: rgba(30, 64, 110, 0.38);
+  stroke: rgba(96, 165, 250, 0.45);
+  stroke-width: 1.2px;
+}
+
+.orsay-svg .map-shell-bg {
+  fill: #111620;
+  stroke: #344156;
+  stroke-width: 1.4px;
+}
+
+.orsay-svg .map-void {
+  fill: rgba(10, 12, 16, 0.72);
+  stroke: rgba(200, 164, 93, 0.34);
+  stroke-width: 1.2px;
+  stroke-dasharray: 6 4;
+}
+
+.orsay-svg .map-rib {
+  stroke: rgba(200, 164, 93, 0.16);
   stroke-width: 1px;
-  cursor: pointer;
+}
+
+.orsay-svg .map-landmark {
+  fill: #171E2B;
+  stroke: #404E67;
+  stroke-width: 1px;
+}
+
+.orsay-svg .map-entry-badge {
+  fill: rgba(245, 158, 11, 0.22);
+  stroke: rgba(251, 191, 36, 0.75);
+  stroke-width: 1.2px;
+}
+
+.orsay-svg .map-entry-text {
+  fill: #FDE68A;
+  font-weight: 700;
+}
+
+.orsay-svg .map-wing-label {
+  fill: #E2C07A;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.orsay-svg .map-sublabel {
+  fill: #94A3B8;
+  font-weight: 600;
+}
+
+.orsay-svg .map-room-caption {
+  fill: #D5CFC4;
+  font-weight: 600;
+}
+
+.orsay-svg .map-closed-note {
+  fill: #FCA5A5;
+  font-weight: 600;
+}
+
+.museum-svg [data-name],
+.louvre-svg [data-name],
+.orsay-svg [data-name] {
   pointer-events: all;
+  fill: #1F2937;
+  stroke: #4B5C78;
+  stroke-width: 1.4px;
+  cursor: pointer;
   transition: fill 130ms ease, stroke 130ms ease;
 }
 
-.louvre-svg [data-name]:hover {
-  fill: #2A3548;
+.museum-svg [data-name]:hover,
+.louvre-svg [data-name]:hover,
+.orsay-svg [data-name]:hover {
+  fill: #2B384C;
   stroke: #C8A45D;
 }
 
-.louvre-svg .room-current {
+.museum-svg .room-tour,
+.louvre-svg .room-tour,
+.orsay-svg .room-tour {
+  fill: rgba(200, 164, 93, 0.28) !important;
+  stroke: #C8A45D !important;
+  stroke-width: 1.8px !important;
+}
+
+.museum-svg .room-advisory,
+.louvre-svg .room-advisory,
+.orsay-svg .room-advisory {
+  fill: rgba(245, 158, 11, 0.36) !important;
+  stroke: #FBBF24 !important;
+  stroke-width: 1.9px !important;
+}
+
+.museum-svg .room-special,
+.louvre-svg .room-special,
+.orsay-svg .room-special {
+  fill: rgba(245, 158, 11, 0.24) !important;
+  stroke: #FBBF24 !important;
+  stroke-width: 2px !important;
+}
+
+.museum-svg .room-new2026,
+.louvre-svg .room-new2026,
+.orsay-svg .room-new2026 {
+  fill: rgba(251, 113, 133, 0.26) !important;
+  stroke: #FB7185 !important;
+  stroke-width: 2.2px !important;
+}
+
+.museum-svg .room-closed,
+.louvre-svg .room-closed,
+.orsay-svg .room-closed {
+  fill: rgba(248, 113, 113, 0.38) !important;
+  stroke: #F87171 !important;
+  stroke-width: 1.6px !important;
+}
+
+.museum-svg .room-current,
+.louvre-svg .room-current,
+.orsay-svg .room-current {
   fill: #C8A45D !important;
   stroke: #FFF7E6 !important;
-  stroke-width: 2.5px !important;
+  stroke-width: 3px !important;
 }
 
-.louvre-svg .room-tour {
-  fill: rgba(200, 164, 93, 0.34) !important;
-  stroke: #C8A45D !important;
-  stroke-width: 1.4px !important;
-}
-
-.louvre-svg .room-closed {
-  fill: rgba(248, 113, 113, 0.42) !important;
-  stroke: #F87171 !important;
-  stroke-width: 1.4px !important;
-}
-
-.louvre-svg .room-advisory {
-  fill: rgba(245, 158, 11, 0.38) !important;
-  stroke: #FBBF24 !important;
-  stroke-width: 1.4px !important;
-}
-
-.louvre-svg .room-label-injected {
+.museum-svg .room-label-injected,
+.louvre-svg .room-label-injected,
+.orsay-svg .room-label-injected {
   pointer-events: none;
   font-family: var(--font-mono);
-  font-weight: 700;
+  font-weight: 800;
   fill: #F2EDE4;
   stroke: #0A0C0F;
-  stroke-width: 1.4px;
+  stroke-width: 2.6px;
   paint-order: stroke fill;
   text-anchor: middle;
   dominant-baseline: central;
@@ -1463,9 +1574,11 @@ button {
 }
 
 .legend-current { background: var(--gold); }
-.legend-tour { background: rgba(200, 164, 93, 0.45); border: 1px solid var(--gold); }
-.legend-advisory { background: rgba(245, 158, 11, 0.55); }
-.legend-closed { background: rgba(248, 113, 113, 0.6); }
+.legend-new2026 { background: rgba(251, 113, 133, 0.72); border: 1px solid #FB7185; }
+.legend-special { background: rgba(245, 158, 11, 0.65); border: 1px solid #FBBF24; }
+.legend-advisory { background: rgba(245, 158, 11, 0.55); border: 1px solid #FBBF24; }
+.legend-closed { background: rgba(248, 113, 113, 0.6); border: 1px solid #F87171; }
+.legend-tour { background: rgba(200, 164, 93, 0.36); border: 1px solid var(--gold); }
 
 /* Modals / Top Drawers */
 .modal-root {
@@ -1796,4 +1909,213 @@ button {
 .sim-detail {
   font-size: 11px;
   color: var(--ink-secondary);
+}
+
+
+/* Seasonal Exhibitions, Highlights Grid & Loan Alerts */
+.chip-top-gold {
+  border-color: var(--gold-border);
+  color: var(--gold-bright);
+  background: rgba(200, 164, 93, 0.12);
+}
+
+.advisory-banner.is-new2026 {
+  background: rgba(251, 113, 133, 0.14);
+  border-bottom-color: rgba(251, 113, 133, 0.38);
+  color: #FECDD3;
+}
+
+.dec2026-banner {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(251, 113, 133, 0.12);
+  border: 1px solid rgba(251, 113, 133, 0.36);
+  color: #FECDD3;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.dec2026-banner.is-special {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #FDE68A;
+}
+
+.loan-alert-card {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(248, 113, 113, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  color: #FECACA;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.loan-alert-card.is-verify {
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #FDE68A;
+}
+
+.loan-alert-title {
+  font-weight: 700;
+  margin-bottom: 3px;
+}
+
+.loan-alert-tip {
+  color: #F2EDE4;
+  margin-top: 4px;
+}
+
+.art-thumb-badges {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  display: flex;
+  gap: 3px;
+}
+
+.art-thumb-special-tag {
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(245, 158, 11, 0.9);
+  color: #0A0C0F;
+  font-size: 9.5px;
+  font-weight: 800;
+}
+
+.art-thumb-loan-tag {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(220, 38, 38, 0.92);
+  color: #FFF;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.art-thumb-card.is-loaned {
+  opacity: 0.72;
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.highlights-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.highlight-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: #121720;
+  border: 1px solid var(--border-hairline);
+  text-align: left;
+  color: var(--ink-primary);
+}
+
+.highlight-card:hover {
+  border-color: var(--gold-border);
+}
+
+.highlight-badge {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(200, 164, 93, 0.18);
+  border: 1px solid var(--gold-border);
+  color: var(--gold-bright);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+/* Multi-Museum Switcher Strip (Locator Drawer, Desktop Sidebar, Inline Room Chip) */
+.museum-switcher-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.museum-switch-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-primary);
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.museum-switch-pill:hover {
+  border-color: var(--gold-border);
+}
+
+.museum-switch-pill.active {
+  background: rgba(200, 164, 93, 0.15);
+  border-color: var(--gold);
+  box-shadow: inset 0 0 0 1px rgba(200, 164, 93, 0.25);
+}
+
+.museum-switch-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.museum-switch-sub {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.fold-museum-switcher {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px 0 10px;
+  background: rgba(10, 12, 15, 0.92);
+}
+
+.fold-museum-tab {
+  flex: 1 1 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-card);
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fold-museum-tab.active {
+  background: rgba(200, 164, 93, 0.16);
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+.museum-inline-chip {
+  flex-shrink: 0;
+  align-self: flex-start;
+  margin-left: 8px;
+  font-size: 11.5px;
+  padding: 4px 9px;
 }

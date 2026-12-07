@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "id": "orsay",
+  "badge": "🕰️",
+  "nameZh": "奥赛美术馆",
+  "nameEn": "Musée d'Orsay",
+  "shortTitleZh": "奥赛",
+  "shortTitleEn": "Orsay",
+  "city": "Paris",
+  "basePath": "./museums/orsay",
+  "defaultRoom": "500",
+  "defaultRoomKey": "orsay-l5-clock",
+  "defaultLevel": "5",
+  "totalCatalogLabel": "5,159",
+  "routePillLabelZh": "奥赛线",
+  "routePillLabelEn": "Orsay Tour",
+  "routeTabLabelZh": "🧭 精选路线与特展",
+  "routeModalTitleZh": "奥赛美术馆 · 40周年精选线与特展",
+  "mapTabLabelZh": "🗺️ 点3层平面图",
+  "keypadTabLabelZh": "🔢 厅号/特展直达",
+  "keypadHintEmpty": "输入展厅数字（如 500 大钟、32 卡耶博特国宝、36 梵高、69 自由女神、90 卡萨特）",
+  "keypadHintNotFound": "未查到该厅号，常见厅号如 500、29–38、52、55、60、64、69、71、0、7、14、90",
+  "keypadMinDigits": 1,
+  "architectureRulesTitle": "奥赛 2026 逛展防迷路铁律",
+  "levels": [
+    { "id": "5", "label": "5 层", "labelEn": "Level 5", "svg": "maps/niveau5.svg" },
+    { "id": "2", "label": "2 层", "labelEn": "Level 2", "svg": "maps/niveau2.svg" },
+    { "id": "0", "label": "0 层", "labelEn": "Level 0", "svg": "maps/niveau0.svg" }
+  ],
+  "mapConfig": {
+    "svgClass": "orsay-svg",
+    "labelLayerId": "orsay-injected-labels",
+    "minLabelSize": 12,
+    "legend": [
+      { "dotClass": "legend-current", "label": "当前厅" },
+      { "dotClass": "legend-new2026", "label": "2026新开/国宝" },
+      { "dotClass": "legend-special", "label": "当期特展" },
+      { "dotClass": "legend-tour", "label": "精选路线" }
+    ]
+  },
+  "gps": {
+    "center": { "lat": 48.859961, "lon": 2.326561 },
+    "radiusMeters": 450,
+    "outsideHint": "当前距离奥赛美术馆约 {distance}m（尚未到馆），可先用 3 层平面图或快捷展厅预习。",
+    "anchors": [
+      {
+        "wing": "Galerie Impressionniste",
+        "label": "塞纳河侧 / 5楼印象派与入口通道 (Côté Seine)",
+        "lat": 48.86022,
+        "lon": 2.32645,
+        "quickRooms": ["500", "29", "32", "36", "14"]
+      },
+      {
+        "wing": "Nef Centrale",
+        "label": "中央大中殿 & 2楼装饰艺术 (Nef / Niveau 2)",
+        "lat": 48.859961,
+        "lon": 2.326561,
+        "quickRooms": ["0", "52", "55", "60", "69"]
+      },
+      {
+        "wing": "Expositions Temporaires",
+        "label": "特展主厅 / 里尔街侧 (Cassatt / Peduzzi / Côté Lille)",
+        "lat": 48.85968,
+        "lon": 2.32668,
+        "quickRooms": ["90", "24", "19", "64", "71"]
+      }
+    ],
+    "transitRules": [
+      {
+        "type": "level_pair",
+        "from": "5",
+        "to": "2",
+        "message": "换层提示：从 5 楼印象派长廊东端（38 室旁）乘扶梯下至 2 楼（直达 52–54 室新重开装饰艺术与 Jenny Holzer 展）。"
+      },
+      {
+        "type": "level_pair",
+        "from": "2",
+        "to": "0",
+        "message": "换层提示：从 2 楼两端楼梯/扶梯下至 0 层中央大中殿，可直奔 14 室马奈或东端 90 室卡萨特百年大展。"
+      },
+      {
+        "type": "level_pair",
+        "from": "0",
+        "to": "5",
+        "message": "冲顶提示：过塞纳河侧临时安检后，直接乘入口侧直梯或扶梯一路冲到 5 楼大钟窗（Salle 500）。"
+      }
+    ]
+  },
+  "quickRooms": [
+    { "room": "500", "label": "500 大钟窗" },
+    { "room": "29", "label": "29 莫奈喜鹊" },
+    { "room": "32", "label": "32 卡耶博特/德加" },
+    { "room": "35", "label": "35 修拉马戏团" },
+    { "room": "36", "label": "36 梵高卧室" },
+    { "room": "37", "label": "37 梵高自画像" },
+    { "room": "52", "label": "52 装饰艺术新开" },
+    { "room": "55", "label": "55 Holzer特展" },
+    { "room": "69", "label": "69 自由女神特展" },
+    { "room": "14", "label": "14 马奈奥林匹亚" },
+    { "room": "90", "label": "90 卡萨特大展" }
+  ],
+  "promptConfig": {
+    "museumNameZh": "巴黎奥赛美术馆",
+    "museumNameEn": "Musée d'Orsay, Paris",
+    "factSheet": "VERIFIED MUSÉE D'ORSAY WINTER 2026 FACTS (40th Anniversary): (1) New openings: Caillebotte's National Treasure 'Boulevard vu d'en haut' debuted Dec 4, 2026 in Room 32; Decorative Arts Rooms 52-54 reopened Dec 5, 2026. (2) Active exhibitions: Mary Cassatt (Room 90), Monet 'Je passe ma vie à peindre' (Rooms 29-35, freshly restored 'La Pie'), Jenny Holzer 'J'AI VU' (Rooms 55-59 & Room 7), Auguste Bartholdi 'Liberty Enlightening the World' (Room 69), Richard Peduzzi 'Vertige' (Room 24), 'Échos de l'Invisible' (Room 8). (3) Confirmed off-site loans during Winter 2026 — NEVER claim these are currently on the wall at Orsay: Tokyo Metropolitan Art Museum (Nov 14 2026-Mar 28 2027) has Van Gogh 'Starry Night Over the Rhône' & 'The Siesta', Caillebotte 'Floor Scrapers', Millet 'Gleaners', Gauguin 'Arearea', Renoir 'Young Girls at the Piano', Monet 'Rue Montorgueil' (Seurat's giant 'Le Cirque' stays in Room 35); National Gallery London (Oct 3 2026-Jan 31 2027) has Renoir 'Bal du moulin de la Galette', 'La Balançoire', 'Dance in the Country' ('Dance in the City' stays in Room 34); Musée de l'Orangerie (Sep 30 2026-Jan 25 2027) has Monet 'La Gare Saint-Lazare'. Cézanne 'Card Players' & 'Apples and Oranges' carry a verify-on-site note for the concurrent Grand Palais exhibition. (4) Main parvis is under 2026-2028 renovation; enter via Quai Anatole-France (Seine side)."
+  },
+  "simFixtures": {
+    "startRoom": "500",
+    "switchRoom": "32",
+    "switchRoomLabel": "Salle 32",
+    "sampleArtworkId": "caillebotte_boulevard_2026",
+    "sampleQuestion": "为什么卡耶博特这幅画被称为法国国宝？"
+  }
+}

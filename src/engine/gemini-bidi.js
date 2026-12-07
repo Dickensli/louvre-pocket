@@ -85,9 +85,11 @@ export class GeminiBidiEngine extends EventTarget {
    * Updates active room/artwork context and hot-updates Gemini 4 Live systemInstruction
    * mid-session via BidiGenerateContentContextUpdate without disconnecting!
    */
-  setContext(room, artwork, roomArtworks = []) {
+  setContext(room, artwork, roomArtworks = [], museumConfig = null) {
     const prefs = this.getPrefs();
-    const sig = `${room?.id || ""}|${artwork?.id || ""}|${prefs.langMode || "zh"}`;
+    if (museumConfig) this.museumConfig = museumConfig;
+    const mid = this.museumConfig?.id || "";
+    const sig = `${mid}|${room?.id || ""}|${artwork?.id || ""}|${prefs.langMode || "zh"}`;
     const changed = sig !== this.lastSiSignature;
     this.currentRoom = room;
     this.currentArtwork = artwork;
@@ -294,8 +296,9 @@ export class GeminiBidiEngine extends EventTarget {
     const siText = buildMuseumSystemInstruction(this.currentRoom, this.currentArtwork, {
       langMode: prefs.langMode || "zh",
       roomArtworks: this.currentRoomArtworks,
+      museumConfig: this.museumConfig,
     });
-    this.lastSiSignature = `${this.currentRoom?.id || ""}|${this.currentArtwork?.id || ""}|${prefs.langMode || "zh"}`;
+    this.lastSiSignature = `${this.museumConfig?.id || ""}|${this.currentRoom?.id || ""}|${this.currentArtwork?.id || ""}|${prefs.langMode || "zh"}`;
 
     const setup = {
       model,
@@ -318,6 +321,7 @@ export class GeminiBidiEngine extends EventTarget {
     const siText = buildMuseumSystemInstruction(room, artwork, {
       langMode: prefs.langMode || "zh",
       roomArtworks,
+      museumConfig: this.museumConfig,
     });
     // Gemini 4 Live supports native mid-session systemInstruction updates via contextUpdate
     this.#sendJson({

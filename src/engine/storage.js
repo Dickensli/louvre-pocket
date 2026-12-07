@@ -1,5 +1,5 @@
 /**
- * Secure runtime credential & local preference storage (v2 — Gemini 4 Live / Hydrogen / TTS).
+ * Secure runtime credential & multi-museum local preference storage (Museum Pocket).
  *
  * Security invariant:
  * - API keys and bearer tokens live STRICTLY in JS closure memory (RAM).
@@ -9,25 +9,27 @@
  *   so API keys stay strictly server-side instead of browser memory.
  */
 
-const PREF_KEY = "louvre_pocket_prefs_v2";
-const LEGACY_PREF_KEY = "louvre_pocket_prefs_v1";
-const JOURNAL_KEY = "louvre_pocket_journal_v2";
-const LEGACY_JOURNAL_KEY = "louvre_pocket_journal_v1";
+const PREF_KEY = "museum_pocket_prefs_v1";
+const LEGACY_PREF_KEYS = ["louvre_pocket_prefs_v2", "louvre_pocket_prefs_v1", "orsay_pocket_prefs_v1"];
+const JOURNALS_KEY = "museum_pocket_journals_v1";
+const LEGACY_LOUVRE_JOURNAL_KEYS = ["louvre_pocket_journal_v2", "louvre_pocket_journal_v1"];
+const LEGACY_ORSAY_JOURNAL_KEYS = ["orsay_pocket_journal_v1"];
 
 // Strictly private closure memory — inaccessible from window/DOM/storage
 let memApiKey = "";
 let memProxyToken = "";
 
 const DEFAULT_PREFS = {
+  activeMuseumId: "louvre",
   transportMode: "3p-direct", // "3p-direct" | "3p-bff"
   bffUrl: "http://127.0.0.1:8787",
   modelName: "models/gemini-4-live",
   thinkingLevel: "LOW", // "MINIMAL" | "LOW" | "MEDIUM" | "HIGH"
   snapModelName: "gemini-4-hydrogen",
   ttsModelName: "gemini-3.8-flash-tts",
-  voiceName: "Leda", // Warm CJK + English bilingual voice
+  voiceName: "Leda", // Warm CJK + English bilingual prebuilt voice
   customVoiceId: "", // Optional Gemini 3.8 TTS replicated/designed voice ID (voice_... or voicekey_...)
-  useCustomVoiceInLive: false, // Live API custom voice requires Paid Tier 3; TTS works on Tier 1+
+  useCustomVoiceInLive: false, // Live API custom voice requires Paid Tier 3; prebuilt voices work on Tier 1+
   langMode: "zh", // "zh" | "en" | "bi"
   execMode: "api", // "local" | "api" — top-level toggle governing image recognition, search, and AI chat
   preferGeminiTtsOnline: true,
@@ -36,17 +38,18 @@ const DEFAULT_PREFS = {
   noPhotoLock: false,
   offlineLock: false,
   gpsAutoSuggest: false,
-  lastRoom: "703",
-  lastRoomKey: "343010",
+  lastRoomByMuseum: {}, // { [museumId]: { room: "703", roomKey: "343010" } }
 };
 
-const DEFAULT_JOURNAL = {
-  visitedRooms: ["703"],
-  visitedArtworks: [],
-  completedStops: [],
-  qaLog: [],
-  artworkChats: {}, // { [artId]: [{ role: "user"|"model", text, hasImage, time }] }
-};
+function makeDefaultJournal(defaultRoom = "703") {
+  return {
+    visitedRooms: defaultRoom ? [String(defaultRoom)] : [],
+    visitedArtworks: [],
+    completedStops: [],
+    qaLog: [],
+    artworkChats: {}, // { [artId]: [{ role: "user"|"model", text, hasImage, source, time }] }
+  };
+}
 
 export function setApiKeyInMemory(key) {
   memApiKey = typeof key === "string" ? key.trim() : "";
@@ -81,18 +84,25 @@ window.addEventListener("pagehide", clearRuntimeSecrets);
 
 export function loadPrefs() {
   try {
-    const raw =
-      window.localStorage.getItem(PREF_KEY) ||
-      window.localStorage.getItem(LEGACY_PREF_KEY);
-    if (!raw) return { ...DEFAULT_PREFS };
+    let raw = window.localStorage.getItem(PREF_KEY);
+    if (!raw) {
+      for (const k of LEGACY_PREF_KEYS) {
+        raw = window.localStorage.getItem(k);
+        if (raw) break;
+      }
+    }
+    if (!raw) return { ...DEFAULT_PREFS, lastRoomByMuseum: {} };
     const parsed = JSON.parse(raw);
     const merged = {
       ...DEFAULT_PREFS,
       ...parsed,
+      lastRoomByMuseum:
+        parsed.lastRoomByMuseum && typeof parsed.lastRoomByMuseum === "object"
+          ? { ...parsed.lastRoomByMuseum }
+          : {},
       apiKey: undefined,
       token: undefined,
     };
-    // Auto-migrate legacy Gemini 2.5 defaults to Gemini 4
     if (String(merged.modelName || "").includes("gemini-2.5-flash-native-audio")) {
       merged.modelName = DEFAULT_PREFS.modelName;
     }
@@ -105,14 +115,25 @@ export function loadPrefs() {
     if (!["zh", "en", "bi"].includes(merged.langMode)) {
       merged.langMode = "zh";
     }
+    if (!["local", "api"].includes(merged.execMode)) {
+      merged.execMode = "api";
+    }
     return merged;
   } catch (_err) {
-    return { ...DEFAULT_PREFS };
+    return { ...DEFAULT_PREFS, lastRoomByMuseum: {} };
   }
 }
 
 export function savePrefs(partial) {
-  const next = { ...loadPrefs(), ...partial };
+  const prev = loadPrefs();
+  const next = {
+    ...prev,
+    ...partial,
+    lastRoomByMuseum: {
+      ...(prev.lastRoomByMuseum || {}),
+      ...(partial.lastRoomByMuseum || {}),
+    },
+  };
   delete next.apiKey;
   delete next.token;
   try {
@@ -123,31 +144,70 @@ export function savePrefs(partial) {
   return next;
 }
 
-export function loadJournal() {
+function loadAllJournalsMap() {
   try {
-    const raw =
-      window.localStorage.getItem(JOURNAL_KEY) ||
-      window.localStorage.getItem(LEGACY_JOURNAL_KEY);
-    if (!raw) return { ...DEFAULT_JOURNAL, artworkChats: {} };
-    const parsed = JSON.parse(raw);
-    return {
-      visitedRooms: Array.isArray(parsed.visitedRooms) ? parsed.visitedRooms : ["703"],
-      visitedArtworks: Array.isArray(parsed.visitedArtworks) ? parsed.visitedArtworks : [],
-      completedStops: Array.isArray(parsed.completedStops) ? parsed.completedStops : [],
-      qaLog: Array.isArray(parsed.qaLog) ? parsed.qaLog : [],
-      artworkChats:
-        parsed.artworkChats && typeof parsed.artworkChats === "object"
-          ? parsed.artworkChats
-          : {},
-    };
+    const raw = window.localStorage.getItem(JOURNALS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") return parsed;
+    }
   } catch (_err) {
-    return { ...DEFAULT_JOURNAL, artworkChats: {} };
+    // Ignore malformed JSON
   }
+  return {};
 }
 
-export function saveJournal(journal) {
+export function loadMuseumJournal(museumId, defaultRoom = "703") {
+  const id = String(museumId || "louvre");
+  const all = loadAllJournalsMap();
+  let parsed = all[id];
+
+  // One-time read fallback from legacy single-museum keys
+  if (!parsed) {
+    const legacyKeys =
+      id === "louvre"
+        ? LEGACY_LOUVRE_JOURNAL_KEYS
+        : id === "orsay"
+        ? LEGACY_ORSAY_JOURNAL_KEYS
+        : [];
+    for (const lk of legacyKeys) {
+      try {
+        const raw = window.localStorage.getItem(lk);
+        if (raw) {
+          parsed = JSON.parse(raw);
+          break;
+        }
+      } catch (_err) {
+        // Ignore
+      }
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object") {
+    return makeDefaultJournal(defaultRoom);
+  }
+  return {
+    visitedRooms: Array.isArray(parsed.visitedRooms)
+      ? parsed.visitedRooms
+      : defaultRoom
+      ? [String(defaultRoom)]
+      : [],
+    visitedArtworks: Array.isArray(parsed.visitedArtworks) ? parsed.visitedArtworks : [],
+    completedStops: Array.isArray(parsed.completedStops) ? parsed.completedStops : [],
+    qaLog: Array.isArray(parsed.qaLog) ? parsed.qaLog : [],
+    artworkChats:
+      parsed.artworkChats && typeof parsed.artworkChats === "object"
+        ? parsed.artworkChats
+        : {},
+  };
+}
+
+export function saveMuseumJournal(museumId, journal) {
+  const id = String(museumId || "louvre");
   try {
-    window.localStorage.setItem(JOURNAL_KEY, JSON.stringify(journal));
+    const all = loadAllJournalsMap();
+    all[id] = journal;
+    window.localStorage.setItem(JOURNALS_KEY, JSON.stringify(all));
   } catch (_err) {
     // Ignore quota errors
   }
@@ -158,9 +218,10 @@ export function clearAllSessionData() {
   clearRuntimeSecrets();
   try {
     window.localStorage.removeItem(PREF_KEY);
-    window.localStorage.removeItem(LEGACY_PREF_KEY);
-    window.localStorage.removeItem(JOURNAL_KEY);
-    window.localStorage.removeItem(LEGACY_JOURNAL_KEY);
+    window.localStorage.removeItem(JOURNALS_KEY);
+    for (const k of [...LEGACY_PREF_KEYS, ...LEGACY_LOUVRE_JOURNAL_KEYS, ...LEGACY_ORSAY_JOURNAL_KEYS]) {
+      window.localStorage.removeItem(k);
+    }
   } catch (_err) {
     // Ignore
   }

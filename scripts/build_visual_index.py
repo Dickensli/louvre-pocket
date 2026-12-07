@@ -1,46 +1,45 @@
 #!/usr/bin/env python3
-"""Builds compact on-device offline visual fingerprints for all 180 Louvre masterpieces.
+"""Builds compact on-device offline visual fingerprints for any Museum Pocket pack.
 
-Computes lighting-robust color grids (full + inner 72% crop), HSV palette histograms,
-and 64-bit structural dHash from Wikimedia Commons Public Domain thumbnails, storing all
-180 entries in ~75 KB JSON (data/visual_fingerprints.json) for <25ms zero-network matching
-on any phone via Canvas2D (src/engine/local-vision.js).
+Computes lighting-robust RGB grids (full + inner 72% crop), HSV palette histograms,
+and 64-bit structural dHash from Wikimedia Commons Public Domain thumbnails, saving
+into `museums/<id>/data/visual_fingerprints.json` for <25ms zero-network phone matching.
 
 Usage:
-  cd ~/louvre-guide-pwa
-  uv run --with pillow python3 scripts/build_visual_index.py
+  uv run --with pillow python3 scripts/build_visual_index.py --museum louvre
+  uv run --with pillow python3 scripts/build_visual_index.py --museum orsay
+  uv run --with pillow python3 scripts/build_visual_index.py --museum all
 """
+import argparse
 import asyncio
 import base64
 import io
 import json
-import math
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_PATH = ROOT / "data" / "masterpieces.json"
-OUT_PATH = ROOT / "data" / "visual_fingerprints.json"
-UA = "LouvrePocketGuide/2.0 (Offline Educational Museum PWA; Wikimedia PD-Art Thumbnail Indexer)"
+MUSEUMS_DIR = ROOT / "museums"
+UA = "MuseumPocket/1.0 (https://github.com/Dickensli/museum-pocket; offline-museum-indexer) Python-urllib/3"
 
 
 def extract_grid_b64(img: Image.Image, size: int) -> str:
     small = img.resize((size, size), Image.Resampling.BILINEAR).convert("RGB")
-    raw = bytes(small.tobytes())
-    return base64.b64encode(raw).decode("ascii")
+    return base64.b64encode(bytes(small.tobytes())).decode("ascii")
 
 
 def extract_hsv_hist_b64(img: Image.Image) -> str:
     small = img.resize((32, 32), Image.Resampling.BILINEAR).convert("RGB")
+    raw = small.tobytes()
     h_bins = [0.0] * 16
     s_bins = [0.0] * 4
     v_bins = [0.0] * 4
-    px = list(small.getdata())
-    n = max(1, len(px))
-    for r, g, b in px:
-        rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
+    n = max(1, len(raw) // 3)
+    for i in range(0, len(raw), 3):
+        rf, gf, bf = raw[i] / 255.0, raw[i + 1] / 255.0, raw[i + 2] / 255.0
         mx = max(rf, gf, bf)
         mn = min(rf, gf, bf)
         df = mx - mn
@@ -63,7 +62,7 @@ def extract_hsv_hist_b64(img: Image.Image) -> str:
 
 def extract_dhash_hex(img: Image.Image) -> str:
     gray = img.resize((9, 8), Image.Resampling.BILINEAR).convert("L")
-    px = list(gray.getdata())
+    px = gray.tobytes()
     bits = 0
     for y in range(8):
         row = y * 9
@@ -76,7 +75,6 @@ def compute_fingerprint(raw_bytes: bytes) -> dict:
     im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
     w, h = im.size
     ar = round(w / max(1, h), 2)
-    # Center 72% crop matches gallery photos with frames/walls cleanly
     cx0, cy0 = int(w * 0.14), int(h * 0.14)
     inner = im.crop((cx0, cy0, max(cx0 + 8, w - cx0), max(cy0 + 8, h - cy0)))
     return {
@@ -91,61 +89,75 @@ def compute_fingerprint(raw_bytes: bytes) -> dict:
 
 def fetch_sync(url: str) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=15) as resp:
         return resp.read()
 
 
-async def main():
-    items = json.loads(DATA_PATH.read_text(encoding="utf-8"))
+async def build_for_museum(museum_id: str):
+    data_path = MUSEUMS_DIR / museum_id / "data" / "masterpieces.json"
+    out_path = MUSEUMS_DIR / museum_id / "data" / "visual_fingerprints.json"
+    items = json.loads(data_path.read_text(encoding="utf-8"))
     existing = {}
-    if OUT_PATH.is_file():
+    if out_path.is_file():
         try:
-            old = json.loads(OUT_PATH.read_text(encoding="utf-8"))
+            old = json.loads(out_path.read_text(encoding="utf-8"))
             for row in old.get("items") or []:
                 existing[row["id"]] = row
         except Exception:
             pass
 
-    sem = asyncio.Semaphore(1)
     results = dict(existing)
     failed = []
     todo = [a for a in items if a["id"] not in results and (a.get("thumb") or "").startswith("https://")]
-    print(f"Resuming visual fingerprints: {len(results)} cached, {len(todo)} remaining...")
+    print(f"[{museum_id}] Resuming visual fingerprints: {len(results)} cached, {len(todo)} remaining...", flush=True)
 
-    async def process_item(art):
+    for idx, art in enumerate(todo, 1):
         aid = art["id"]
         url = art.get("thumb") or ""
-        async with sem:
-            for attempt in range(4):
-                try:
-                    raw = await asyncio.to_thread(fetch_sync, url)
-                    fp = compute_fingerprint(raw)
-                    results[aid] = {"id": aid, "r": str(art.get("room") or ""), **fp}
-                    await asyncio.sleep(0.42)
-                    return
-                except Exception as exc:
-                    msg = str(exc)
-                    if attempt == 3:
-                        failed.append((aid, msg))
-                        return
-                    backoff = (2.5 * (attempt + 1)) if "429" in msg else (0.7 * (attempt + 1))
-                    await asyncio.sleep(backoff)
+        for attempt in range(4):
+            try:
+                raw = await asyncio.to_thread(fetch_sync, url)
+                fp = compute_fingerprint(raw)
+                results[aid] = {"id": aid, "r": str(art.get("room") or ""), **fp}
+                await asyncio.sleep(1.1)
+                break
+            except urllib.error.HTTPError as exc:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                if attempt == 3:
+                    failed.append((aid, f"HTTP {exc.code}: {exc.reason}"))
+                    break
+                if exc.code == 429:
+                    wait_s = float(retry_after) if (retry_after and retry_after.isdigit()) else (4.0 * (attempt + 1))
+                    await asyncio.sleep(min(20.0, wait_s))
+                elif exc.code == 404 and "/500px-" in url:
+                    url = url.replace("/500px-", "/330px-")
+                    await asyncio.sleep(0.8)
+                else:
+                    await asyncio.sleep(1.2 * (attempt + 1))
+            except Exception as exc:
+                if attempt == 3:
+                    failed.append((aid, str(exc)))
+                    break
+                await asyncio.sleep(1.2 * (attempt + 1))
 
-    for art in todo:
-        await process_item(art)
-        if len(results) % 25 == 0:
+        if idx % 10 == 0 or idx == len(todo):
             ordered = [results[a["id"]] for a in items if a["id"] in results]
-            OUT_PATH.write_text(json.dumps({"version": 1, "count": len(ordered), "items": ordered}, separators=(",", ":")), encoding="utf-8")
+            out_path.write_text(json.dumps({"version": 1, "count": len(ordered), "items": ordered}, separators=(",", ":")), encoding="utf-8")
+            print(f"[{museum_id}] [{idx}/{len(todo)}] cached={len(ordered)}/{len(items)}, failed={len(failed)}", flush=True)
+
     ordered = [results[a["id"]] for a in items if a["id"] in results]
-    payload = {
-        "version": 1,
-        "count": len(ordered),
-        "items": ordered,
-    }
-    OUT_PATH.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    print(f"Visual fingerprints built: {len(ordered)}/{len(items)} ({OUT_PATH.stat().st_size // 1024} KB), failed={len(failed)}")
-    if failed:
-        print("Sample failures:", failed[:5])
+    out_path.write_text(json.dumps({"version": 1, "count": len(ordered), "items": ordered}, separators=(",", ":")), encoding="utf-8")
+    print(f"[{museum_id}] Done: {len(ordered)}/{len(items)} ({out_path.stat().st_size // 1024} KB), failed={len(failed)}", flush=True)
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="Build offline visual fingerprints for Museum Pocket packs")
+    parser.add_argument("--museum", default="all", help="Museum ID (louvre, orsay) or 'all'")
+    args = parser.parse_args()
+    reg = json.loads((MUSEUMS_DIR / "index.json").read_text(encoding="utf-8"))
+    ids = [m["id"] for m in reg.get("museums", [])] if args.museum == "all" else [args.museum]
+    for mid in ids:
+        await build_for_museum(mid)
 
 
 if __name__ == "__main__":

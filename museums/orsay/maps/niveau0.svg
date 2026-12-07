@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560">
+  <!-- Seine River Band + 2026-2028 Temporary Entrance/Exit -->
+  <rect class="map-seine" x="20" y="14" width="960" height="44" rx="10"/>
+  <text class="map-sublabel" x="240" y="41" text-anchor="middle" font-size="13">SEINE · QUAI ANATOLE-FRANCE</text>
+  <rect class="map-entry-badge" x="455" y="20" width="380" height="32" rx="16"/>
+  <text class="map-entry-text" x="645" y="40" text-anchor="middle" font-size="11.5">⚠️ 2026–2028 临时出入口（改走塞纳河侧 · 进馆直上5F）</text>
+
+  <!-- Outer Station Shell -->
+  <rect class="map-shell-bg" x="30" y="70" width="940" height="422" rx="18"/>
+
+  <!-- West Entrance & Elevators to Level 5 -->
+  <rect class="map-landmark" x="48" y="216" width="76" height="106" rx="10"/>
+  <text class="map-sublabel" x="86" y="262" text-anchor="middle" font-size="11">安检大厅</text>
+  <text class="map-sublabel" x="86" y="280" text-anchor="middle" font-size="10.5">⬆ 直上 5F</text>
+
+  <!-- Clickable Room Shapes (ALL 9 Level 0 room IDs) -->
+  <g id="orsay-l0-rooms">
+    <!-- North Wing: Côté Seine -->
+    <rect data-name="orsay-l0-1" x="136" y="90" width="144" height="106" rx="8"/>
+    <rect data-name="orsay-l0-4" x="292" y="90" width="144" height="106" rx="8"/>
+    <rect data-name="orsay-l0-7" x="448" y="90" width="136" height="106" rx="8"/>
+    <rect data-name="orsay-l0-8" x="596" y="90" width="122" height="106" rx="8"/>
+    <rect data-name="orsay-l0-14" x="730" y="90" width="212" height="106" rx="8"/>
+
+    <!-- Central Axis: Grande Nef + Temporary Exhibition Galleries -->
+    <rect data-name="orsay-l0-nef" x="136" y="216" width="582" height="106" rx="10"/>
+    <rect data-name="orsay-l0-90" x="734" y="216" width="208" height="238" rx="10"/>
+
+    <!-- South Wing: Côté Lille -->
+    <rect data-name="orsay-l0-19" x="136" y="342" width="284" height="112" rx="8"/>
+    <rect data-name="orsay-l0-24" x="436" y="342" width="282" height="112" rx="8"/>
+  </g>
+
+  <!-- Room Captions -->
+  <text class="map-room-caption" x="208" y="182" text-anchor="middle" font-size="10.5">安格尔 · 德拉克洛瓦</text>
+  <text class="map-room-caption" x="364" y="182" text-anchor="middle" font-size="10.5">米勒《拾穗者》</text>
+  <text class="map-room-caption" x="516" y="182" text-anchor="middle" font-size="10.5">⭐ 库尔贝大厅</text>
+  <text class="map-room-caption" x="657" y="182" text-anchor="middle" font-size="10.5">⭐ Orsay Lab</text>
+  <text class="map-room-caption" x="836" y="182" text-anchor="middle" font-size="10.5">马奈《奥林匹亚》</text>
+
+  <text class="map-room-caption" x="427" y="305" text-anchor="middle" font-size="11.5">GRANDE NEF · 0 层中央大中殿（19 世纪雕塑大道 · 卡尔波/蓬蓬）</text>
+  <text class="map-room-caption" x="838" y="428" text-anchor="middle" font-size="11">🔥 卡萨特百年大展</text>
+  <text class="map-room-caption" x="838" y="444" text-anchor="middle" font-size="10">Mary Cassatt (90)</text>
+
+  <text class="map-room-caption" x="278" y="438" text-anchor="middle" font-size="10.5">学院派沙龙 · 维纳斯的诞生</text>
+  <text class="map-room-caption" x="577" y="438" text-anchor="middle" font-size="10.5">⭐ Peduzzi 40周年展 + 歌剧院剖面</text>
+
+  <!-- South Parvis Construction Notice -->
+  <text class="map-closed-note" x="500" y="528" text-anchor="middle" font-size="12">RUE DE LILLE · PARVIS VALÉRY GISCARD D'ESTAING（2026–2028 广场入口封闭施工 · 请由北侧塞纳河通道出入）</text>
+</svg>

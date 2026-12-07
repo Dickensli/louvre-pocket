@@ -2,7 +2,7 @@
  * Continuous Rear Camera Lens Controller
  *
  * Designed for uninterrupted solo museum walking:
- * - Acquires rear environment camera cleanly on Pixel Fold / iPhone / Android.
+ * - Acquires rear environment camera cleanly on phones, foldables, and tablets.
  * - Handles OS backgrounding & track interruption by auto-resuming when page returns to foreground.
  * - Includes an instant "No-Photo Gallery Lock" shutter for restricted exhibitions.
  * - Downscales frames on an offscreen canvas to <=768px JPEG (~45-120KB) for low-latency Live/Snap.

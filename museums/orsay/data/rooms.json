@@ -1,0 +1,457 @@
+[
+  {
+    "id": "orsay-l5-clock",
+    "room": "500",
+    "code": "Clock",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Grande Horloge & Café Campana",
+    "nameZh": "五楼大钟窗 & 坎帕纳咖啡馆",
+    "status": "open",
+    "advisory": "开馆时段 第一批冲上 5 楼先拍大钟窗剪影（朝北正对塞纳河、杜乐丽花园与蒙马特圣心堂），10 点后排队会变长。",
+    "dec2026Exhibition": "40 周年经典地标 · 1900 年奥赛火车站原装玻璃巨钟",
+    "neighbors": [
+      "29",
+      "30",
+      "32",
+      "35"
+    ],
+    "count": 4
+  },
+  {
+    "id": "orsay-l5-29",
+    "room": "29",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 29 · Early Impressionism & Monet",
+    "nameZh": "29 室 · 早期印象派与莫奈百年特展起点",
+    "status": "special",
+    "advisory": "2026 冬季 实况核验：莫奈百年特展路线《Je passe ma vie à peindre》（9/30–1/24）在此开启，最新修复的《喜鹊》与《罂粟花田》《花园中的女人》在馆；⚠️《圣拉扎尔火车站》正借展至河对岸橘园美术馆（步行过桥 10 分钟 去橘园正好能看到！）。",
+    "dec2026Exhibition": "Claude Monet: « Je passe ma vie à peindre » (2026/09/30–2027/01/24)",
+    "neighbors": [
+      "500",
+      "30",
+      "31"
+    ],
+    "count": 48
+  },
+  {
+    "id": "orsay-l5-30",
+    "room": "30",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 30 · Monet, Pissarro & Sisley",
+    "nameZh": "30 室 · 莫奈、毕沙罗与西斯莱外光风景",
+    "status": "special",
+    "advisory": "莫奈百年路线 29–35 室核心段；⚠️ 莫奈《蒙托格伊街 1878 节庆》已借展东京（2026/11/14–2027/3/28），本厅重点看《撑阳伞的女人》《红屋顶》《马利港的洪水》。",
+    "dec2026Exhibition": "Claude Monet: « Je passe ma vie à peindre » (Rooms 29–35)",
+    "neighbors": [
+      "29",
+      "31",
+      "32"
+    ],
+    "count": 56
+  },
+  {
+    "id": "orsay-l5-31",
+    "room": "31",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 31 · Manet, Morisot & Bazille",
+    "nameZh": "31 室 · 马奈、莫里索与巴齐耶",
+    "status": "special",
+    "advisory": "莫奈百年路线 29–35 室沿线；看马奈《阳台》与莫里索《摇篮》。",
+    "dec2026Exhibition": "Impressionist Gallery · Rooms 29–35",
+    "neighbors": [
+      "30",
+      "32",
+      "33"
+    ],
+    "count": 44
+  },
+  {
+    "id": "orsay-l5-32",
+    "room": "32",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 32 · Renoir, Degas & Caillebotte National Treasure",
+    "nameZh": "32 室 · 雷诺阿、德加与 2026 新入藏国宝卡耶博特",
+    "status": "new2026",
+    "advisory": "🔥 2026 冬季 实况核验：12/4 刚挂出的法国新国宝卡耶博特《从高处俯瞰林荫大道》与德加《十四岁的小舞者》《苦艾酒》《舞蹈课》稳妥在馆！⚠️ 雷诺阿《煎饼磨坊的舞会》《秋千》正借展伦敦国家美术馆（2026 冬季借展伦敦国家美术馆，至 2027/01/31），卡耶博特《刨地板的工人》正借展东京。",
+    "dec2026Exhibition": "NEW Dec 4, 2026: Caillebotte National Treasure « Boulevard vu d'en haut »",
+    "neighbors": [
+      "31",
+      "33",
+      "500"
+    ],
+    "count": 62
+  },
+  {
+    "id": "orsay-l5-33",
+    "room": "33",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 33 · Monet Rouen Cathedral & Water Lilies",
+    "nameZh": "33 室 · 莫奈《鲁昂大教堂》与蓝色睡莲",
+    "status": "special",
+    "advisory": "莫奈百年路线高潮厅：本馆收藏 5 幅《鲁昂大教堂》，部分借展橘园特展，其余版本与《蓝色睡莲》《绿色和谐睡莲池》留馆联展。",
+    "dec2026Exhibition": "Claude Monet: « Je passe ma vie à peindre » (Rooms 29–35)",
+    "neighbors": [
+      "32",
+      "34",
+      "35"
+    ],
+    "count": 52
+  },
+  {
+    "id": "orsay-l5-34",
+    "room": "34",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 34 · Renoir Dances & Portraits",
+    "nameZh": "34 室 · 雷诺阿双舞图与钢琴少女",
+    "status": "open",
+    "advisory": "2026 冬季 实况核验：雷诺阿《城市之舞》在馆！⚠️ 姐妹作《乡村之舞》正借展伦敦国家美术馆，《弹钢琴的少女》正借展东京。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "33",
+      "35",
+      "36"
+    ],
+    "count": 46
+  },
+  {
+    "id": "orsay-l5-35",
+    "room": "35",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 35 · Cézanne, Seurat & Neo-Impressionism",
+    "nameZh": "35 室 · 塞尚《玩纸牌的人》与修拉点彩派",
+    "status": "special",
+    "advisory": "2026 冬季 实况核验：修拉巨幅原作《马戏团》（185.5×152.5 cm）稳妥在馆（仅小稿借展东京）！⚠️ 塞尚《玩纸牌的人》《苹果与橘子》因 9/23–1/17 大皇宫联展《Cezanne et nous》存在临时借调可能，以现场挂画为准。",
+    "dec2026Exhibition": "Claude Monet Trail Finale & Post-Impressionist Transition",
+    "neighbors": [
+      "34",
+      "36",
+      "37"
+    ],
+    "count": 58
+  },
+  {
+    "id": "orsay-l5-36",
+    "room": "36",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 36 · Van Gogh: Arles & Starry Night",
+    "nameZh": "36 室 · 梵高圣殿：《罗纳河上的星夜》与阿尔勒卧室",
+    "status": "open",
+    "advisory": "2026 冬季 实况核验：梵高《在阿尔勒的卧室》与《诗人欧仁·博克像》在馆，紧邻 37 室看 1889《自画像》《奥维尔教堂》《加歇医生像》！⚠️《罗纳河上的星夜》与《午睡》正借展东京（2026/11/14–2027/3/28）。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "35",
+      "37",
+      "38"
+    ],
+    "count": 32
+  },
+  {
+    "id": "orsay-l5-37",
+    "room": "37",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 37 · Van Gogh: Saint-Rémy & Auvers-sur-Oise",
+    "nameZh": "37 室 · 梵高：《自画像》《奥维尔教堂》与加歇医生",
+    "status": "open",
+    "advisory": "直面 1889 蓝色旋涡《自画像》与生命最后 70 天在奥维尔画下的《奥维尔教堂》。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "36",
+      "38",
+      "52"
+    ],
+    "count": 28
+  },
+  {
+    "id": "orsay-l5-38",
+    "room": "38",
+    "level": "5",
+    "wing": "Galerie Impressionniste",
+    "name": "Salle 38 · Gauguin & Douanier Rousseau",
+    "nameZh": "38 室 · 高更大溪地与卢梭奇幻丛林",
+    "status": "open",
+    "advisory": "2026 冬季 实况核验：高更《沙滩上的大溪地女人》《美丽的安热尔》与卢梭《弄蛇女》稳妥在馆！⚠️ 高更《欢愉 (Arearea)》正借展东京。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "37",
+      "52",
+      "71"
+    ],
+    "count": 42
+  },
+  {
+    "id": "orsay-l2-52",
+    "room": "52",
+    "level": "2",
+    "wing": "Niveau Médian",
+    "name": "Salles 52–54 · Galerie Nicole Dassault (Decorative Arts 1850–1890)",
+    "nameZh": "52–54 室 · 2026/12/5 焕新重开：法国装饰艺术与路易十五沙龙",
+    "status": "new2026",
+    "advisory": "🔥 40 周年重磅新开！闭馆修缮多年后刚于 2026 年 12 月 5 日重开，展出近 150 件第二帝国与第三共和国初期家具、玻璃、瓷器、银器与完整复原的「路易十五沙龙」！",
+    "dec2026Exhibition": "NEW Dec 5, 2026: Reopened French Decorative Arts Galleries 52–54 & Louis XV Salon",
+    "neighbors": [
+      "55",
+      "60",
+      "38"
+    ],
+    "count": 150
+  },
+  {
+    "id": "orsay-l2-55",
+    "room": "55",
+    "level": "2",
+    "wing": "Niveau Médian",
+    "name": "Salles 55–59 · Jenny Holzer: J'AI VU",
+    "nameZh": "55–59 室 · 特展《Jenny Holzer：我看见》",
+    "status": "special",
+    "advisory": "2026 冬季 在展（2026/10/20–2027/2/21）：美国观念艺术大师 Jenny Holzer 的文字光影与投影装置占据 55–59 室，并延伸进馆内多处常设历史画与库尔贝展厅。",
+    "dec2026Exhibition": "Jenny Holzer: « J'AI VU » (2026/10/20–2027/02/21)",
+    "neighbors": [
+      "52",
+      "60",
+      "64"
+    ],
+    "count": 35
+  },
+  {
+    "id": "orsay-l2-60",
+    "room": "60",
+    "level": "2",
+    "wing": "Niveau Médian",
+    "name": "Salles 60–63 · Rodin Terrace & Sculpture",
+    "nameZh": "60–63 室 · 罗丹雕塑露台（俯瞰中殿）",
+    "status": "open",
+    "advisory": "二楼露台既能贴近看罗丹《地狱之门》《青铜时代》，又能俯拍整个火车站中殿全景。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "52",
+      "55",
+      "64",
+      "71",
+      "69"
+    ],
+    "count": 45
+  },
+  {
+    "id": "orsay-l2-64",
+    "room": "64",
+    "level": "2",
+    "wing": "Niveau Médian",
+    "name": "Salles 64–68 · Art Nouveau & Foreign Schools",
+    "nameZh": "64–68 室 · 新艺术运动、惠斯勒与北欧象征主义",
+    "status": "open",
+    "advisory": "《惠斯勒的母亲》2026 年 5–9 月曾借展伦敦泰特不列颠大展，秋季结束回馆；若遇返馆布展微调，以现场导览屏为准。同区必看吉马德地铁风格家具与蒙克、雷东。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "55",
+      "60",
+      "71"
+    ],
+    "count": 78
+  },
+  {
+    "id": "orsay-l2-69",
+    "room": "69",
+    "level": "2",
+    "wing": "Niveau Médian",
+    "name": "Salle 69 · Auguste Bartholdi: Liberty Enlightening the World",
+    "nameZh": "69 室 · 特展《巴托尔迪：自由女神照耀世界》",
+    "status": "special",
+    "advisory": "🔥 2026 冬季 在展（2026/9/15–2027/1/31）：纪念美国建国 250 周年特展！展出奥赛珍藏的巴托尔迪自由女神铜像模型、手稿与埃菲尔钢结构图纸（0 层塞纳河廊还有配套 VR 体验）。",
+    "dec2026Exhibition": "« Auguste Bartholdi: Liberty Enlightening the World » (2026/09/15–2027/01/31)",
+    "neighbors": [
+      "60",
+      "64",
+      "71"
+    ],
+    "count": 32
+  },
+  {
+    "id": "orsay-l2-71",
+    "room": "71",
+    "level": "2",
+    "wing": "Niveau Médian",
+    "name": "Salles 71–72 · The Nabis & Toulouse-Lautrec",
+    "nameZh": "71–72 室 · 纳比派与图卢兹-洛特雷克（红磨坊）",
+    "status": "open",
+    "advisory": "波纳尔《白猫》、维亚尔《公共花园》、丹尼斯与红磨坊灵魂人物洛特雷克的夜间巴黎。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "69",
+      "60",
+      "64",
+      "0",
+      "14"
+    ],
+    "count": 64
+  },
+  {
+    "id": "orsay-l0-nef",
+    "room": "0",
+    "code": "Nef",
+    "level": "0",
+    "wing": "Nef Centrale",
+    "name": "Grande Nef · 19th-Century Sculpture Hall",
+    "nameZh": "0 层中央大中殿 · 19 世纪雕塑大道",
+    "status": "open",
+    "advisory": "⚠️ 2026/3/10–2028 广场与入口大修施工中：全部展厅照常开放，但进馆与出馆路线临时改走塞纳河一侧（Quai Anatole-France）。中殿必看卡尔波《舞蹈》与蓬蓬《白熊》。",
+    "dec2026Exhibition": "Musée d'Orsay 40th Anniversary (1986–2026)",
+    "neighbors": [
+      "1",
+      "4",
+      "14",
+      "19",
+      "90",
+      "24"
+    ],
+    "count": 110
+  },
+  {
+    "id": "orsay-l0-1",
+    "room": "1",
+    "level": "0",
+    "wing": "Côté Seine",
+    "name": "Salles 1–3 · Ingres, Delacroix & Romanticism",
+    "nameZh": "1–3 室 · 安格尔《泉》与德拉克洛瓦",
+    "status": "open",
+    "advisory": "沿中殿右侧（塞纳河侧）按时间推进，从古典完美线条走到浪漫主义激情。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "0",
+      "4",
+      "7"
+    ],
+    "count": 55
+  },
+  {
+    "id": "orsay-l0-4",
+    "room": "4",
+    "level": "0",
+    "wing": "Côté Seine",
+    "name": "Salles 4–6 · Millet & Barbizon Realism",
+    "nameZh": "4–6 室 · 米勒《拾穗者》《晚祷》与巴比松派",
+    "status": "open",
+    "advisory": "2026 冬季 实况核验：米勒《晚祷》与罗莎·博纳尔《尼韦奈的耕作》稳妥在馆！⚠️ 米勒《拾穗者》正借展东京（2026/11/14–2027/3/28）。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "1",
+      "7",
+      "8",
+      "0"
+    ],
+    "count": 48
+  },
+  {
+    "id": "orsay-l0-7",
+    "room": "7",
+    "level": "0",
+    "wing": "Côté Seine",
+    "name": "Salle 7 · Gustave Courbet",
+    "nameZh": "7 室 · 库尔贝震撼大厅（奥南的葬礼 / 世界的起源）",
+    "status": "special",
+    "advisory": "整面墙巨幅《奥南的葬礼》与《画家工作室》，以及全馆维基百科阅读量最高的《世界的起源》；2026 秋冬季亦与 Jenny Holzer 文字投影隔空对话。",
+    "dec2026Exhibition": "Jenny Holzer dialogue touches Courbet gallery (Oct 2026–Feb 2027)",
+    "neighbors": [
+      "4",
+      "8",
+      "14"
+    ],
+    "count": 38
+  },
+  {
+    "id": "orsay-l0-8",
+    "room": "8",
+    "level": "0",
+    "wing": "Côté Seine",
+    "name": "Salle 8 · Échos de l'Invisible (Orsay Lab)",
+    "nameZh": "8 室 · 特展《无形的回声》(Orsay Lab)",
+    "status": "special",
+    "advisory": "2026 冬季 在展（2026/10/13–2027/1/3）：艺术家 Jad Bestautte 与巴黎硝石库医院青少年共创的 Orsay Lab 实验展，就在 0 层 8 室。",
+    "dec2026Exhibition": "« Échos de l'Invisible » (2026/10/13–2027/01/03)",
+    "neighbors": [
+      "7",
+      "14",
+      "0"
+    ],
+    "count": 16
+  },
+  {
+    "id": "orsay-l0-14",
+    "room": "14",
+    "level": "0",
+    "wing": "Côté Seine",
+    "name": "Salles 14–18 · Édouard Manet & Birth of Modernism",
+    "nameZh": "14–18 室 · 马奈革命厅：《奥林匹亚》与《草地上的午餐》",
+    "status": "open",
+    "advisory": "现代艺术的「1863 爆炸现场」：《奥林匹亚》《草地上的午餐》《吹笛子的少年》同区震撼登场！",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "7",
+      "8",
+      "0",
+      "90"
+    ],
+    "count": 64
+  },
+  {
+    "id": "orsay-l0-19",
+    "room": "19",
+    "level": "0",
+    "wing": "Côté Lille",
+    "name": "Salles 19–22 · Salon Academicism & Symbolism",
+    "nameZh": "19–22 室 · 学院派沙龙（卡巴内尔 / 布格罗 / 莫罗）",
+    "status": "open",
+    "advisory": "中殿左侧（里尔街侧）：和 14 室的马奈形成极致反差——这里挂着当年沙龙最受追捧的《维纳斯的诞生》《堕落的罗马人》和奇幻的莫罗《幽灵》。",
+    "dec2026Exhibition": "",
+    "neighbors": [
+      "0",
+      "24",
+      "90"
+    ],
+    "count": 72
+  },
+  {
+    "id": "orsay-l0-24",
+    "room": "24",
+    "code": "Archi",
+    "level": "0",
+    "wing": "Côté Lille",
+    "name": "Cabinet d'architecture (Espace Paris) · Vertige: Richard Peduzzi",
+    "nameZh": "24 室 · 建筑展区（巴黎歌剧院剖面模型 + Peduzzi 40周年特展）",
+    "status": "special",
+    "advisory": "2026 冬季 在展（2026/10/6–2027/1/17）：40 周年特别展《Vertige. Richard Peduzzi à Orsay》展出传奇舞美大师的巨型建筑与剧场模型，紧邻巴黎歌剧院剖面模型。",
+    "dec2026Exhibition": "« Vertige. Richard Peduzzi à Orsay » (2026/10/06–2027/01/17)",
+    "neighbors": [
+      "19",
+      "0"
+    ],
+    "count": 28
+  },
+  {
+    "id": "orsay-l0-90",
+    "room": "90",
+    "code": "Expo",
+    "level": "0",
+    "wing": "Expositions Temporaires",
+    "name": "Galeries d'expositions temporaires · Mary Cassatt. L'indépendante",
+    "nameZh": "0 层特展主厅 · 玛丽·卡萨特百年大展《独立者》",
+    "status": "special",
+    "advisory": "🔥 2026 冬季 必看重磅特展（2026/10/6–2027/1/31）：纪念卡萨特逝世百年、法国首次大型回顾展！汇聚波士顿美术馆与伦敦国家肖像馆近 80 件借展真迹，青瓷绿版画厅 + 1893 芝加哥世博会 18 米失落壁画《现代女性》数字复原。如时间紧凑，建议挑 3 件镇展之宝做 15 分钟精华速览。",
+    "dec2026Exhibition": "« Mary Cassatt. L'indépendante » (2026/10/06–2027/01/31)",
+    "neighbors": [
+      "0",
+      "14",
+      "19"
+    ],
+    "count": 80
+  }
+]

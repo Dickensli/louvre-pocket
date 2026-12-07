@@ -8,13 +8,13 @@
  * Supports:
  * - Prebuilt & Extended Voice Library names (Leda, Aoede, Kore, etc.)
  * - Replicated custom user voice IDs (`voice_...` or stateless `voicekey_...`)
- * - Persistent Cache Storage ("louvre-tts-v1") for zero-network offline replay
+ * - Persistent Cache Storage ("museum-tts-v1") for zero-network offline replay
  * - In-browser 24kHz mono WAV recording & `POST /v1beta/voices` voice replication
  */
 
 import { resolveTtsHttpConfig, resolveVoicesHttpConfig } from "./transport.js";
 
-const TTS_CACHE_NAME = "louvre-tts-v1";
+const TTS_CACHE_NAME = "museum-tts-v1";
 
 function base64ToUint8(b64) {
   const bin = atob(b64);
@@ -319,7 +319,7 @@ export async function createReplicatedVoice({
   prefs,
   sourceWavBase64,
   consentWavBase64,
-  displayName = "My Louvre Guide Voice",
+  displayName = "My Museum Pocket Voice",
   store = true,
 }) {
   const cfg = resolveVoicesHttpConfig(prefs);
@@ -356,7 +356,7 @@ export async function createReplicatedVoice({
     }
     const voiceId = data.id || data.key || data.voice?.id || data.voice?.key || "";
     if (!voiceId) {
-      return { ok: false, error: "服务端未返回 voice_id，请检查账号是否已升级至 Paid Tier 1+" };
+      return { ok: false, error: "服务端未返回 voice_id，请检查 API Key 是否具备 Voice Replication 权限（Tier 3）" };
     }
     return { ok: true, voiceId, expireTime: data.expire_time || "" };
   } catch (_err) {

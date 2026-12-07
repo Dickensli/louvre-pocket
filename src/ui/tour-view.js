@@ -1,5 +1,5 @@
 /**
- * 3-Hour Anti-Lost Solo Guided Tour View
+ * Unified Guided Tour Route & Optional Seasonal Exhibitions View (Museum Pocket)
  */
 
 import { clear, el } from "./dom.js";
@@ -28,31 +28,34 @@ export class TourView {
     const route = this.ctx.catalog.tourRoute;
     if (!route) return;
 
+    const museum = this.ctx.museum;
     const curRoom = this.ctx.positioning.getRoom();
     const completed = new Set(this.ctx.journal.completedStops || []);
-    const pct = Math.round((completed.size / route.stops.length) * 100);
+    const stops = Array.isArray(route.stops) ? route.stops : [];
+    const pct = stops.length ? Math.round((completed.size / stops.length) * 100) : 0;
+    const highlights = this.ctx.catalog.getSpecialHighlights().highlights;
 
-    // Header & pace bar
+    // 1) Header & pace bar
     this.container.appendChild(
       el("div", { class: "card card-gold" }, [
         el("div", {
           class: "section-eyebrow",
-          text: `${route.startClock}–${route.endClock} · ${route.stops.length} 站防迷路串联`,
+          text: `${route.startClock || ""}–${route.endClock || ""} · ${stops.length} 站防迷路串联`,
         }),
         el("h1", {
           class: "serif-title",
           style: { margin: "0 0 4px 0", fontSize: "20px" },
           text: route.title,
         }),
-        el("div", { class: "room-hero-sub", text: route.subtitle }),
+        el("div", { class: "room-bar-sub", text: route.subtitle }),
         el("div", { class: "tour-pace-bar" }, [
           el("div", { class: "tour-pace-fill", style: { width: `${pct}%` } }),
         ]),
         el("div", {
           class: "field-hint",
-          text: `已完成 ${completed.size} / ${route.stops.length} 站（${pct}%） · ${route.dateNote}`,
+          text: `已完成 ${completed.size} / ${stops.length} 站（${pct}%）${route.dateNote ? ` · ${route.dateNote}` : ""}`,
         }),
-        el("div", { class: "tour-cue", text: `入馆口令：${route.entryTip}` }),
+        route.entryTip ? el("div", { class: "tour-cue", text: `入馆指引：${route.entryTip}` }) : null,
         el("div", { class: "art-action-row", style: { marginBottom: "0" } }, [
           el(
             "button",
@@ -79,40 +82,96 @@ export class TourView {
       ])
     );
 
-    // Architectural Anti-Lost Rules
-    this.container.appendChild(
-      el("div", { class: "card" }, [
-        el("div", {
-          class: "section-eyebrow",
-          text: "卢浮宫建筑防迷路铁律",
-        }),
-        ...route.architectureRules.map((rule) =>
+    // 2) Optional Seasonal Highlights / Special Exhibitions Grid
+    if (highlights.length) {
+      this.container.appendChild(
+        el("div", { class: "card card-gold" }, [
           el("div", {
-            style: { fontSize: "13px", color: "#ABA497", marginBottom: "6px" },
-            text: `• ${rule}`,
-          })
-        ),
-      ])
-    );
+            class: "section-eyebrow",
+            text: `🔥 ${museum?.nameZh || ""}当期重磅特展与新开一览`,
+          }),
+          el(
+            "div",
+            { class: "highlights-grid" },
+            highlights.map((item) => {
+              const art = item.artworkId
+                ? this.ctx.catalog.getMasterpieceById(item.artworkId)
+                : null;
+              return el(
+                "button",
+                {
+                  class: "highlight-card",
+                  type: "button",
+                  onClick: () => {
+                    if (art) {
+                      this.ctx.openArtwork(art, { autoplay: this.autoplayOnChip });
+                    } else {
+                      this.ctx.goToRoom(item.room, "highlight");
+                    }
+                    this.ctx.closeModal();
+                  },
+                },
+                [
+                  el("div", {}, [
+                    el("span", { class: "highlight-badge", text: item.badge }),
+                    el("div", {
+                      style: { fontWeight: "700", fontSize: "13.5px", color: "#F2EDE4" },
+                      text: item.title,
+                    }),
+                    el("div", {
+                      class: "field-hint",
+                      text: [item.floor, item.room ? `Salle ${item.room}` : "", item.dates]
+                        .filter(Boolean)
+                        .join(" · "),
+                    }),
+                  ]),
+                  el("span", { class: "room-pill-badge", text: `→ ${item.room}` }),
+                ]
+              );
+            })
+          ),
+        ])
+      );
+    }
 
-    // Stops
-    for (const stop of route.stops) {
-      const isCurrent = curRoom && curRoom.room === stop.room;
+    // 3) Architectural Anti-Lost Rules
+    if (Array.isArray(route.architectureRules) && route.architectureRules.length) {
+      this.container.appendChild(
+        el("div", { class: "card" }, [
+          el("div", {
+            class: "section-eyebrow",
+            text: museum?.architectureRulesTitle || "建筑防迷路铁律",
+          }),
+          ...route.architectureRules.map((rule) =>
+            el("div", {
+              style: { fontSize: "13px", color: "#ABA497", marginBottom: "6px" },
+              text: `• ${rule}`,
+            })
+          ),
+        ])
+      );
+    }
+
+    // 4) Stops
+    for (const stop of route.stops || []) {
+      const isCurrent = curRoom && String(curRoom.room) === String(stop.room);
       const isDone = completed.has(stop.step);
-
       const curArtId = this.ctx.currentArtwork?.id;
       const artBtns = (stop.artworkIds || [])
         .map((id) => this.ctx.catalog.getMasterpieceById(id))
         .filter(Boolean)
         .map((art) => {
           const isFocused = curArtId === art.id;
-          const roomNote = art.room !== stop.room ? ` (Salle ${art.room})` : "";
+          const roomNote = String(art.room) !== String(stop.room) ? ` (Salle ${art.room})` : "";
           return el(
             "button",
             {
               class: `pill-btn pill-btn-sm ${isFocused ? "pill-btn-gold" : ""}`,
               type: "button",
-              onClick: () => this.ctx.openArtwork(art, { autoplay: this.autoplayOnChip }),
+              onClick: () => {
+                this.ctx.openArtwork(art, { autoplay: this.autoplayOnChip });
+                this.ctx.closeModal();
+              },
             },
             [`${isFocused ? "▶ 正在看" : "🎧"} ${art.titleZh || art.titleEn}${roomNote}`]
           );
@@ -140,12 +199,12 @@ export class TourView {
               style: { margin: "4px 0 2px 0", fontSize: "17px" },
               text: stop.title,
             }),
-            el("div", { class: "room-hero-sub", text: stop.subtitle }),
+            el("div", { class: "room-bar-sub", text: stop.subtitle }),
             stop.advisory
               ? el("div", {
                   class: "hotspot-callout",
                   style: { marginTop: "8px", marginBottom: "6px" },
-                  text: `2026 提醒：${stop.advisory}`,
+                  text: `展厅提醒：${stop.advisory}`,
                 })
               : null,
             el("div", { class: "tour-cue", text: `怎么走：${stop.walkingCue}` }),
@@ -167,7 +226,7 @@ export class TourView {
                     this.ctx.closeModal();
                   },
                 },
-                [`到达 Salle ${stop.room}`]
+                [`直达 Salle ${stop.room}`]
               ),
               el(
                 "button",
@@ -175,23 +234,11 @@ export class TourView {
                   class: "pill-btn pill-btn-sm",
                   type: "button",
                   onClick: () => {
-                    this.ctx.goToRoom(stop.room, "tour");
-                    this.ctx.focusRoomOnMap();
-                  },
-                },
-                ["看地图"]
-              ),
-              el(
-                "button",
-                {
-                  class: "pill-btn pill-btn-ghost pill-btn-sm",
-                  type: "button",
-                  onClick: () => {
-                    this.ctx.toggleStopCompleted(stop.step);
+                    this.ctx.toggleCompletedStop(stop.step);
                     this.render();
                   },
                 },
-                [isDone ? "✓ 已完成" : "标记走完"]
+                [isDone ? "✓ 已走完" : "标记本站完成"]
               ),
             ]),
           ]
@@ -199,39 +246,45 @@ export class TourView {
       );
     }
 
-    // Bonus loop + exit tip
-    if (route.bonusLoop) {
+    // 5) Optional Bonus Loop & Exit Tip
+    if (route.bonusLoop || route.exitTip) {
       this.container.appendChild(
         el("div", { class: "card" }, [
-          el("div", { class: "section-eyebrow", text: "余兴加时彩蛋" }),
-          el("h3", {
-            class: "serif-title",
-            style: { margin: "0 0 6px 0", fontSize: "16px" },
-            text: route.bonusLoop.title,
-          }),
-          el("div", {
-            style: { fontSize: "13px", color: "#ABA497", marginBottom: "10px" },
-            text: route.bonusLoop.note,
-          }),
-          el(
-            "div",
-            { class: "art-action-row", style: { marginBottom: "0" } },
-            route.bonusLoop.rooms.map((rn) =>
-              el(
-                "button",
-                {
-                  class: "pill-btn pill-btn-sm",
-                  type: "button",
-                  onClick: () => {
-                    this.ctx.goToRoom(rn, "bonus");
-                    this.ctx.closeModal();
-                  },
-                },
-                [`直达 Salle ${rn}`]
+          route.bonusLoop
+            ? el("div", {
+                class: "section-eyebrow",
+                text: `✨ ${route.bonusLoop.title || "时间充裕加时彩蛋"}`,
+              })
+            : null,
+          route.bonusLoop?.note
+            ? el("div", {
+                style: { fontSize: "13px", color: "#ABA497", marginBottom: "8px" },
+                text: route.bonusLoop.note,
+              })
+            : null,
+          route.bonusLoop?.rooms?.length
+            ? el(
+                "div",
+                { class: "art-action-row", style: { marginBottom: "10px" } },
+                route.bonusLoop.rooms.map((rn) =>
+                  el(
+                    "button",
+                    {
+                      class: "pill-btn pill-btn-sm",
+                      type: "button",
+                      onClick: () => {
+                        this.ctx.goToRoom(rn, "bonus");
+                        this.ctx.closeModal();
+                      },
+                    },
+                    [`加时直达 Salle ${rn}`]
+                  )
+                )
               )
-            )
-          ),
-          el("div", { class: "tour-cue", text: `出馆衔接：${route.exitTip}` }),
+            : null,
+          route.exitTip
+            ? el("div", { class: "tour-cue", text: `离馆建议：${route.exitTip}` })
+            : null,
         ])
       );
     }

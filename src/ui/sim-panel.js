@@ -13,7 +13,7 @@
  */
 
 import { synthesizeGeminiTts } from "../engine/gemini-tts.js";
-import { saveJournal } from "../engine/storage.js";
+import { saveMuseumJournal } from "../engine/storage.js";
 import { clear, el, showToast } from "./dom.js";
 
 export class SelfTestSimulator {
@@ -31,12 +31,13 @@ export class SelfTestSimulator {
   #captureSnapshotOnce() {
     if (this.snapshot) return;
     this.snapshot = {
+      museumId: this.ctx.museum?.id || "louvre",
       prefs: { ...this.ctx.getPrefs() },
       journal: JSON.parse(JSON.stringify(this.ctx.journal)),
     };
   }
 
-  restoreSnapshot() {
+  async restoreSnapshot() {
     if (!this.snapshot) {
       showToast("当前无需还原（尚未修改配置）");
       return;
@@ -44,14 +45,18 @@ export class SelfTestSimulator {
     this.ctx.walkStage.exitLiveMode();
     this.ctx.walkStage.closeCameraInline();
     this.ctx.closeModal();
+    if (this.snapshot.museumId && this.ctx.museum?.id !== this.snapshot.museumId) {
+      await this.ctx.switchMuseum(this.snapshot.museumId);
+    }
     this.ctx.updatePrefs(this.snapshot.prefs);
     this.ctx.journal = JSON.parse(JSON.stringify(this.snapshot.journal));
-    saveJournal(this.ctx.journal);
-    const roomKey = this.snapshot.prefs.lastRoomKey || this.snapshot.prefs.lastRoom || "703";
+    saveMuseumJournal(this.snapshot.museumId || this.ctx.museum?.id || "louvre", this.ctx.journal);
+    const savedLoc = this.snapshot.prefs.lastRoomByMuseum?.[this.ctx.museum?.id] || {};
+    const roomKey = savedLoc.roomKey || this.ctx.museum?.defaultRoomKey || this.ctx.museum?.defaultRoom || "703";
     if (this.ctx.catalog.getRoomByKey(roomKey)) {
       this.ctx.goToRoomKey(roomKey, "restore");
     } else {
-      this.ctx.goToRoom(this.snapshot.prefs.lastRoom || "703", "restore");
+      this.ctx.goToRoom(savedLoc.room || this.ctx.museum?.defaultRoom || "703", "restore");
     }
     this.ctx.connectivity.probeNow({ manual: true });
     this.snapshot = null;
@@ -165,9 +170,14 @@ export class SelfTestSimulator {
     };
 
     try {
+      const fx = this.ctx.museum?.simFixtures || {
+        startRoom: "703",
+        switchRoom: "711",
+        sampleQuestion: "蒙娜丽莎的微笑为什么这么神秘？",
+      };
       // 1) Connect Gemini 4 Live (ThinkingConfig LOW) + resumption handle
       await this.#injectFault("reset");
-      this.ctx.goToRoom("703", "sim");
+      this.ctx.goToRoom(fx.startRoom, "sim");
       await wait(120);
       await this.connectMockBff();
       const t1 = await waitUntil(
@@ -192,10 +202,10 @@ export class SelfTestSimulator {
       const vFrames = this.telemetry?.stats?.videoFrames || 0;
       record("2. 主界面内联虚拟镜头 + 1fps 推流", vFrames >= 1, `已推送 ${vFrames} 帧 JPEG 给 Live`);
 
-      // 3) Mid-session switch to Salle 711 (Mona Lisa) -> verify BidiGenerateContentContextUpdate SI hot-swap without reconnect
+      // 3) Mid-session switch room -> verify BidiGenerateContentContextUpdate SI hot-swap without reconnect
       const sessBeforeCtx = this.telemetry?.stats?.sessionCount || 0;
       const ctxBefore = this.telemetry?.stats?.contextUpdates || 0;
-      this.ctx.goToRoom("711", "sim");
+      this.ctx.goToRoom(fx.switchRoom, "sim");
       await waitUntil(async () => {
         await this.#pollStats();
         return (this.telemetry?.stats?.contextUpdates || 0) > ctxBefore;
@@ -203,28 +213,28 @@ export class SelfTestSimulator {
       const ctxAfter = this.telemetry?.stats?.contextUpdates || 0;
       const sessAfterCtx = this.telemetry?.stats?.sessionCount || 0;
       record(
-        "3. 切展厅/作品热更新 SI (contextUpdate 不断线)",
+        `3. 切展厅 (${fx.startRoom}→${fx.switchRoom}) 热更新 SI (不断线)`,
         ctxAfter > ctxBefore && sessAfterCtx === sessBeforeCtx,
         `contextUpdates ${ctxBefore}→${ctxAfter}, sessions=${sessAfterCtx}`
       );
 
       // 4) Send Live question via realtimeInput.text -> verify thinking + subtitles + per-artwork chat in slide-up overlay
-      const monaArt = this.ctx.walkStage.getActiveArtwork();
-      const chatBefore = this.ctx.getArtworkChat(monaArt?.id).length;
+      const activeArt = this.ctx.walkStage.getActiveArtwork();
+      const chatBefore = this.ctx.getArtworkChat(activeArt?.id).length;
       let sawThinking = false;
       const onThink = (ev) => {
         if (ev.detail?.status === "IN_PROGRESS") sawThinking = true;
       };
       this.ctx.live.addEventListener("thinking_status", onThink);
-      this.ctx.live.sendTextQuestion("蒙娜丽莎的微笑为什么这么神秘？");
+      this.ctx.live.sendTextQuestion(fx.sampleQuestion);
       await waitUntil(
-        () => this.ctx.getArtworkChat(monaArt?.id).length >= chatBefore + 2,
+        () => this.ctx.getArtworkChat(activeArt?.id).length >= chatBefore + 2,
         3400
       );
       this.ctx.live.removeEventListener("thinking_status", onThink);
-      const chatList = this.ctx.getArtworkChat(monaArt?.id);
+      const chatList = this.ctx.getArtworkChat(activeArt?.id);
       const chatAfter = chatList.length;
-      const subOk = chatList.some((m) => (m.text || "").includes("渐隐法"));
+      const subOk = chatList.some((m) => m.role === "model" && (m.text || "").length > 10);
       record(
         "4. Live 提问 → Thinking 状态 + 上滑对话流 + 本画主键隔离",
         subOk && chatAfter >= chatBefore + 2 && sawThinking && this.ctx.walkStage.chatOpen,
@@ -261,18 +271,18 @@ export class SelfTestSimulator {
 
       // 7) Typing + Photo (Gemini 4 Hydrogen /api/snap) + Live Gemini 3.8 TTS (/api/tts + Cache)
       const frameB64 = this.ctx.camera.captureJpegBase64(512, 0.65);
-      const snapRes = await this.ctx.askTypedWithPhoto("请识别这幅画并讲两个细节", frameB64, monaArt);
+      const snapRes = await this.ctx.askTypedWithPhoto("请识别这幅画并讲两个细节", frameB64, activeArt);
       this.ctx.walkStage.render();
       const ttsKey = `sim-tts-${Date.now()}`;
       const tts1 = await synthesizeGeminiTts({
         prefs: this.ctx.getPrefs(),
-        text: "Welcome to Salle 711, home of the Mona Lisa.",
+        text: `Welcome to ${this.ctx.museum?.nameEn || "the museum"}, Salle ${fx.switchRoom}.`,
         lang: "en",
         cacheKey: ttsKey,
       });
       const tts2 = await synthesizeGeminiTts({
         prefs: this.ctx.getPrefs(),
-        text: "Welcome to Salle 711, home of the Mona Lisa.",
+        text: `Welcome to ${this.ctx.museum?.nameEn || "the museum"}, Salle ${fx.switchRoom}.`,
         lang: "en",
         cacheKey: ttsKey,
       });
@@ -290,14 +300,14 @@ export class SelfTestSimulator {
         `snap=${snapRes.ok}, tts1=${tts1.ok}, tts2Cached=${Boolean(tts2.cached)}`
       );
 
-      // 8) Trigger Louvre_Wifi_Gratuit captive portal hijack -> verify offline guard
+      // 8) Trigger public museum Wi-Fi captive portal hijack -> verify offline guard
       await this.#injectFault("captive");
       await this.ctx.connectivity.probeNow();
       await this.ctx.connectivity.probeNow();
       const captiveCaught =
         this.ctx.connectivity.captivePortalDetected && this.ctx.connectivity.mode === "offline";
       record(
-        "8. 模拟卢浮宫 Wi-Fi 认证页劫持 → 防护降级离线",
+        "8. 模拟展馆 Wi-Fi 认证页劫持 → 防护降级离线",
         captiveCaught,
         captiveCaught ? "已拦截 HTML 劫持并切离线" : `mode=${this.ctx.connectivity.mode}`
       );
@@ -310,6 +320,26 @@ export class SelfTestSimulator {
         "9. 顶部本地模式 + 手机端离线视觉识图",
         locOk,
         locOk ? `Top1: ${locRes.matches[0].title} (${locRes.matches[0].confidencePct}%)` : (locRes.error || "failed")
+      );
+
+      // 10) Live Runtime Multi-Museum Pack Hot-Swap!
+      const origMuseumId = this.ctx.museum?.id || "louvre";
+      const otherEntry = (this.ctx.registry?.listMuseums?.() || []).find((m) => m.id !== origMuseumId);
+      const otherMuseumId = otherEntry?.id || (origMuseumId === "louvre" ? "orsay" : "louvre");
+      await this.ctx.switchMuseum(otherMuseumId);
+      const otherCount = this.ctx.catalog.masterpieces.length;
+      const otherLoc = await this.ctx.identifyArtworkFromPhoto(frameB64);
+      const swapOk =
+        this.ctx.museum?.id === otherMuseumId &&
+        otherCount > 0 &&
+        otherLoc.ok &&
+        otherLoc.matches.length > 0;
+      await this.ctx.switchMuseum(origMuseumId);
+      const restoreOk = this.ctx.museum?.id === origMuseumId;
+      record(
+        `10. 热切换博物馆包 (${origMuseumId} ↔ ${otherMuseumId}) + 独立指纹库/对话隔离`,
+        swapOk && restoreOk,
+        `swapped=${otherMuseumId}(${otherCount}件, localMatch=${otherLoc.ok}) → restored=${this.ctx.museum?.id}`
       );
 
       // Restore healthy state cleanly
@@ -360,7 +390,7 @@ export class SelfTestSimulator {
           disabled: this.running,
           onClick: () => this.runFullSuite(),
         },
-        [this.running ? "⏳ 正在跑 9 项自测..." : "▶ 一键跑完 9 项 v3 自测"]
+        [this.running ? "⏳ 正在跑 10 项全馆自测..." : "▶ 一键跑完 10 项全馆自测"]
       ),
       el(
         "button",
@@ -386,9 +416,11 @@ export class SelfTestSimulator {
           class: "pill-btn pill-btn-sm",
           type: "button",
           onClick: () => {
-            // Test gentle GPS wing suggestion (Sully wing coords, 18m accuracy)
-            this.ctx.positioning.evaluateCoords(48.86058, 2.33872, 18);
-            showToast("已模拟 Sully 馆 GPS 定位（顶部应出现温和切厅建议）");
+            const anchor = this.ctx.museum?.gps?.anchors?.[1] || this.ctx.museum?.gps?.anchors?.[0];
+            if (anchor) {
+              this.ctx.positioning.evaluateCoords(anchor.lat, anchor.lon, 18);
+              showToast(`已模拟 ${anchor.label} GPS 定位（顶部应出现温和切厅建议）`);
+            }
           },
         },
         ["📍 模拟 GPS 建议"]

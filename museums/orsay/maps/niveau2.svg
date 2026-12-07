@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560">
+  <!-- Seine River Band (North) -->
+  <rect class="map-seine" x="20" y="14" width="960" height="44" rx="10"/>
+  <text class="map-sublabel" x="500" y="40" text-anchor="middle" font-size="14">SEINE · CÔTÉ SEINE (NORTH / 塞纳河侧)</text>
+
+  <!-- Outer Station Shell -->
+  <rect class="map-shell-bg" x="30" y="70" width="940" height="440" rx="18"/>
+
+  <!-- Central Grand Nave Open Void -->
+  <rect class="map-void" x="180" y="228" width="640" height="106" rx="12"/>
+  <text class="map-sublabel" x="500" y="276" text-anchor="middle" font-size="13">GRANDE NEF TERRACE VOID</text>
+  <text class="map-sublabel" x="500" y="297" text-anchor="middle" font-size="11">二楼中殿挑空视野（俯瞰 0 层雕塑大道）</text>
+
+  <!-- West & East Vertical Transit -->
+  <rect class="map-landmark" x="56" y="232" width="106" height="98" rx="10"/>
+  <text class="map-sublabel" x="109" y="276" text-anchor="middle" font-size="11">⇅ 西端扶梯</text>
+  <text class="map-sublabel" x="109" y="295" text-anchor="middle" font-size="10.5">5F ↔ 2F ↔ 0F</text>
+
+  <rect class="map-landmark" x="838" y="232" width="106" height="98" rx="10"/>
+  <text class="map-sublabel" x="891" y="276" text-anchor="middle" font-size="11">⇅ 东端扶梯</text>
+  <text class="map-sublabel" x="891" y="295" text-anchor="middle" font-size="10.5">5F ↔ 2F ↔ 0F</text>
+
+  <!-- Clickable Room Shapes (ALL 6 Level 2 room IDs) -->
+  <g id="orsay-l2-rooms">
+    <rect data-name="orsay-l2-52" x="62" y="92" width="250" height="118" rx="10"/>
+    <rect data-name="orsay-l2-55" x="330" y="92" width="290" height="118" rx="10"/>
+    <rect data-name="orsay-l2-64" x="638" y="92" width="296" height="118" rx="10"/>
+
+    <rect data-name="orsay-l2-60" x="190" y="352" width="215" height="118" rx="10"/>
+    <rect data-name="orsay-l2-69" x="421" y="352" width="188" height="118" rx="10"/>
+    <rect data-name="orsay-l2-71" x="625" y="352" width="200" height="118" rx="10"/>
+  </g>
+
+  <!-- Room Captions -->
+  <text class="map-room-caption" x="187" y="194" text-anchor="middle" font-size="11">🔥12/5 新重开 · 装饰艺术 52–54</text>
+  <text class="map-room-caption" x="475" y="194" text-anchor="middle" font-size="11">⭐ Jenny Holzer: J'AI VU (55–59)</text>
+  <text class="map-room-caption" x="786" y="194" text-anchor="middle" font-size="11">新艺术 · 惠斯勒母亲 (64–68)</text>
+
+  <text class="map-room-caption" x="297" y="454" text-anchor="middle" font-size="11">罗丹雕塑露台 (60–63)</text>
+  <text class="map-room-caption" x="515" y="454" text-anchor="middle" font-size="11">🗽 自由女神特展 (69)</text>
+  <text class="map-room-caption" x="725" y="454" text-anchor="middle" font-size="11">纳比派 · 红磨坊 (71–72)</text>
+
+  <!-- Footer Label -->
+  <text class="map-wing-label" x="52" y="496" font-size="14">NIVEAU 2 · NIVEAU MÉDIAN (二楼夹层展区)</text>
+</svg>

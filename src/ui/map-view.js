@@ -1,80 +1,91 @@
 /**
- * Interactive Official 4-Floor Louvre SVG Map View
+ * Unified Multi-Museum Interactive SVG Floorplan Map Widget (Museum Pocket)
  *
- * Verified official binding invariant:
- * - Binds #salles rect elements strictly via `data-name` attribute matching rooms.json keys
- *   (391/392 = 99.7% official match; never uses id="_affichage").
- * - Dynamically injects crisp SVG <text> room number labels at each rect center because
- *   official Louvre SVGs omit room-number labels.
- * - Colors: current room (gold), 3h tour route stops (warm gold tint), 2026 closed (crimson),
- *   2026 advisory 700/705 (amber).
- * - Supports pan, wheel zoom, button zoom, pinch zoom, and tap-to-jump-to-room.
+ * Driven 100% by the active museum pack's `museum.json` (`levels`, `mapConfig`):
+ * - Loads `./museums/<id>/maps/niveau<lvl>.svg` cleanly and caches per `${museumId}:${level}`.
+ * - Binds room shapes strictly via `data-name` matching `rooms.json` keys.
+ * - Dynamically injects crisp SVG `<text>` room numbers using SVGTransformList / CTM centers.
+ * - Supports pan, wheel zoom, button zoom, pinch zoom, delegated tap-to-jump, and live museum hot-swap.
  */
 
 import { clear, el, parseSanitizedSvg, svgEl } from "./dom.js";
-
-const LEVELS = [
-  { id: "-1", label: "-1 层" },
-  { id: "0", label: "0 层" },
-  { id: "1", label: "1 层" },
-  { id: "2", label: "2 层" },
-];
+import { resolveMuseumPath } from "../museum-registry.js";
 
 const svgTextCache = new Map();
 
-function fetchSvgTextCached(level) {
+function fetchSvgTextCached(museumConfig, level) {
   const lvl = String(level);
-  let pending = svgTextCache.get(lvl);
+  const cacheKey = `${museumConfig?.id || "louvre"}:${lvl}`;
+  let pending = svgTextCache.get(cacheKey);
   if (!pending) {
-    pending = fetch(`./assets/maps/niveau${lvl}.svg`)
+    const levelEntry = (museumConfig?.levels || []).find((l) => String(l.id) === lvl);
+    const relPath = levelEntry?.svg || `maps/niveau${lvl}.svg`;
+    const url = resolveMuseumPath(museumConfig, relPath);
+    pending = fetch(url)
       .then((resp) => (resp.ok ? resp.text() : null))
       .catch(() => null);
-    svgTextCache.set(lvl, pending);
+    svgTextCache.set(cacheKey, pending);
   }
   return pending;
 }
 
-export class LouvreMapWidget {
+export class MuseumMapWidget {
   constructor(hostEl, ctx, { compact = false } = {}) {
     this.hostEl = hostEl;
     this.ctx = ctx;
     this.compact = compact;
-    this.currentLevel = "1";
-    this.loadedLevel = null;
-    this.loadingPromise = null;
     this.scale = 1;
     this.tx = 0;
     this.ty = 0;
     this.dragging = false;
     this.dragMoved = false;
+    this.startPt = null;
     this.lastPt = null;
+    this.capturedPointerId = null;
     this.pointers = new Map();
     this.pinchDist = 0;
     this.svgNode = null;
-    this.tourRoomKeys = new Set(
-      (ctx.catalog.tourRoute?.stops || []).map((s) => String(s.roomKey))
-    );
+    this.loadedKey = null;
+    this.loadingPromise = null;
+    this.currentLevel = String(ctx.museum?.defaultLevel || "1");
+    this.tourRoomKeys = new Set();
 
+    this.rebuildForMuseum();
+  }
+
+  rebuildForMuseum() {
+    this.loadedKey = null;
+    this.loadingPromise = null;
+    this.svgNode = null;
+    const levels = this.ctx.museum?.levels || [{ id: "0", label: "0 层" }];
+    this.currentLevel = String(this.ctx.museum?.defaultLevel || levels[0].id);
+    this.tourRoomKeys = new Set(
+      (this.ctx.catalog.tourRoute?.stops || [])
+        .map((s) => s.roomKey || this.ctx.catalog.getRoomByNumber(s.room)?.id)
+        .filter(Boolean)
+        .map(String)
+    );
     this.#buildShell();
   }
 
   #buildShell() {
     clear(this.hostEl);
     this.levelBtns = new Map();
+    const levels = this.ctx.museum?.levels || [{ id: "0", label: "0 层" }];
     const levelTabs = el(
       "div",
       { class: "level-tabs" },
-      LEVELS.map((lv) => {
+      levels.map((lv) => {
         const btn = el(
           "button",
           {
-            class: `level-tab ${lv.id === this.currentLevel ? "active" : ""}`,
+            class: `level-tab ${String(lv.id) === this.currentLevel ? "active" : ""}`,
             type: "button",
             onClick: () => this.loadLevel(lv.id, false),
           },
           [lv.label]
         );
-        this.levelBtns.set(lv.id, btn);
+        this.levelBtns.set(String(lv.id), btn);
         return btn;
       })
     );
@@ -126,12 +137,17 @@ export class LouvreMapWidget {
       ]),
     ]);
 
-    const legend = el("div", { class: "map-legend" }, [
-      el("span", {}, [el("i", { class: "legend-dot legend-current" }), "当前厅"]),
-      el("span", {}, [el("i", { class: "legend-dot legend-tour" }), "3h 路线"]),
-      el("span", {}, [el("i", { class: "legend-dot legend-advisory" }), "2026 提示(700/705)"]),
-      el("span", {}, [el("i", { class: "legend-dot legend-closed" }), "2026 闭馆"]),
-    ]);
+    const legendItems = this.ctx.museum?.mapConfig?.legend || [
+      { dotClass: "legend-current", label: "当前厅" },
+      { dotClass: "legend-tour", label: "精选路线" },
+    ];
+    const legend = el(
+      "div",
+      { class: "map-legend" },
+      legendItems.map((item) =>
+        el("span", {}, [el("i", { class: `legend-dot ${item.dotClass}` }), item.label])
+      )
+    );
 
     const shell = el("div", { class: "map-shell" }, [
       this.compact ? null : toolbar,
@@ -141,7 +157,6 @@ export class LouvreMapWidget {
     this.hostEl.appendChild(shell);
 
     if (this.compact) {
-      // Allow external fold header to mount compact level tabs
       this.compactLevelTabs = levelTabs;
     }
   }
@@ -150,26 +165,33 @@ export class LouvreMapWidget {
     return this.compactLevelTabs;
   }
 
-  async syncToRoom(room) {
+  async syncToRoom(room, { center = false } = {}) {
     if (!room) return;
     const lvl = String(room.level);
+    const targetKey = `${this.ctx.museum?.id || "louvre"}:${lvl}`;
     if (this.currentLevel === lvl && this.loadingPromise) {
       await this.loadingPromise;
       this.#refreshHighlights();
+      if (center) window.requestAnimationFrame(() => this.focusCurrentRoom());
       return;
     }
-    if (this.loadedLevel !== lvl || !this.svgNode) {
-      await this.loadLevel(lvl, true);
+    if (this.loadedKey !== targetKey || !this.svgNode) {
+      await this.loadLevel(lvl, center);
     } else {
       this.#refreshHighlights();
+      if (center) window.requestAnimationFrame(() => this.focusCurrentRoom());
     }
   }
 
   async loadLevel(level, centerOnCurrent = false) {
     const reqLevel = String(level);
+    const museumCfg = this.ctx.museum;
+    const museumId = museumCfg?.id || "louvre";
+    const targetKey = `${museumId}:${reqLevel}`;
+
     if (this.currentLevel === reqLevel && this.loadingPromise) {
       await this.loadingPromise;
-      if (centerOnCurrent && this.loadedLevel === reqLevel) {
+      if (centerOnCurrent && this.loadedKey === targetKey) {
         window.requestAnimationFrame(() => this.focusCurrentRoom());
       }
       return;
@@ -180,30 +202,34 @@ export class LouvreMapWidget {
     }
 
     const loadTask = (async () => {
-      const rawSvg = await fetchSvgTextCached(reqLevel);
+      const rawSvg = await fetchSvgTextCached(museumCfg, reqLevel);
       if (!rawSvg) {
-        svgTextCache.delete(reqLevel);
+        svgTextCache.delete(targetKey);
         return;
       }
-      if (this.currentLevel !== reqLevel) return;
+      if (this.currentLevel !== reqLevel || this.ctx.museum?.id !== museumId) return;
 
       const parsed = parseSanitizedSvg(rawSvg);
       if (!parsed) return;
-      parsed.classList.add("louvre-svg");
+      const svgClass = museumCfg?.mapConfig?.svgClass || "louvre-svg";
+      const labelLayerId = museumCfg?.mapConfig?.labelLayerId || "museum-injected-labels";
+      const minLabelSize = Number(museumCfg?.mapConfig?.minLabelSize) || 5;
+      const isArchitectural =
+        museumCfg?.mapConfig?.labelStyle === "architectural" || svgClass === "orsay-svg";
+
+      parsed.classList.add("museum-svg", svgClass);
       parsed.setAttribute("preserveAspectRatio", "xMidYMid meet");
 
-      // Mount SVG into DOM first so SVGMatrix / CTM calculations operate on a live SVG tree
       clear(this.transformLayer);
       this.transformLayer.appendChild(parsed);
       this.svgNode = parsed;
-      this.loadedLevel = reqLevel;
+      this.loadedKey = targetKey;
 
-      // Inject room number labels and bind clicks strictly via data-name -> rooms.json key
-      const labelLayer = svgEl("g", { id: "louvre-injected-labels" });
-      const rects = parsed.querySelectorAll("rect[data-name], polygon[data-name], path[data-name]");
+      const labelLayer = svgEl("g", { id: labelLayerId });
+      const shapes = parsed.querySelectorAll("rect[data-name], polygon[data-name], path[data-name]");
       const seenLabel = new Set();
 
-      rects.forEach((shape) => {
+      shapes.forEach((shape) => {
         const key = shape.getAttribute("data-name");
         const room = this.ctx.catalog.getRoomByKey(key);
         if (!room) return;
@@ -211,18 +237,20 @@ export class LouvreMapWidget {
         shape.setAttribute("data-room-num", room.room);
         shape.classList.add("room-clickable");
 
-        if (shape.tagName.toLowerCase() === "rect" && !seenLabel.has(key)) {
+        if (!seenLabel.has(key)) {
           const metrics = this.#getRectCenterInRoot(parsed, shape);
-          if (metrics && metrics.w >= 5 && metrics.h >= 5) {
+          if (metrics && metrics.w >= minLabelSize && metrics.h >= minLabelSize) {
             seenLabel.add(key);
-            const fontSize = Math.max(
-              3.6,
-              Math.min(10.5, Math.min(metrics.w * 0.38, metrics.h * 0.54))
-            );
-            const strokeW = Math.max(0.55, Math.min(1.2, fontSize * 0.16));
+            const fontSize = isArchitectural
+              ? Math.max(15, Math.min(28, Math.min(metrics.w * 0.28, metrics.h * 0.34)))
+              : Math.max(6.5, Math.min(13, Math.min(metrics.w * 0.38, metrics.h * 0.45)));
+            const strokeW = isArchitectural
+              ? Math.max(2.0, fontSize * 0.14)
+              : Math.max(1.2, fontSize * 0.18);
+            const yPos = isArchitectural ? metrics.cy - 10 : metrics.cy;
             const lbl = svgEl("text", {
               x: metrics.cx.toFixed(1),
-              y: metrics.cy.toFixed(1),
+              y: yPos.toFixed(1),
               class: "room-label-injected",
               "font-size": fontSize.toFixed(1),
               "stroke-width": strokeW.toFixed(2),
@@ -275,7 +303,6 @@ export class LouvreMapWidget {
     const localCx = x + w / 2;
     const localCy = y + h / 2;
 
-    // Accumulate SVGTransformList matrices from svgRoot down to shape (works even when display:none)
     const chain = [];
     let cur = shape;
     while (cur && cur !== svgRoot) {
@@ -296,7 +323,6 @@ export class LouvreMapWidget {
       }
     }
 
-    // Fallback to live CTM when visible if needed
     if (!hasBaseTransform && typeof shape.getCTM === "function" && typeof svgRoot.getCTM === "function") {
       const rect = shape.getBoundingClientRect();
       if (rect.width > 0) {
@@ -326,12 +352,23 @@ export class LouvreMapWidget {
       const key = shape.getAttribute("data-name");
       const room = this.ctx.catalog.getRoomByKey(key);
       if (!room) return;
-      shape.classList.remove("room-current", "room-tour", "room-closed", "room-advisory");
+      shape.classList.remove(
+        "room-current",
+        "room-tour",
+        "room-closed",
+        "room-advisory",
+        "room-special",
+        "room-new2026"
+      );
 
       if (key === curKey) {
         shape.classList.add("room-current");
       } else if (room.status === "closed") {
         shape.classList.add("room-closed");
+      } else if (room.status === "new2026") {
+        shape.classList.add("room-new2026");
+      } else if (room.status === "special") {
+        shape.classList.add("room-special");
       } else if (room.status === "advisory") {
         shape.classList.add("room-advisory");
       } else if (this.tourRoomKeys.has(key)) {
@@ -353,7 +390,8 @@ export class LouvreMapWidget {
       this.resetView();
       return;
     }
-    if (String(room.level) !== this.currentLevel || this.loadedLevel !== this.currentLevel) {
+    const targetKey = `${this.ctx.museum?.id || "louvre"}:${room.level}`;
+    if (String(room.level) !== this.currentLevel || this.loadedKey !== targetKey) {
       this.loadLevel(room.level, true);
       return;
     }
@@ -365,7 +403,7 @@ export class LouvreMapWidget {
     if (!vpRect.width || !elRect.width) return;
     const cx = elRect.left - vpRect.left + elRect.width / 2;
     const cy = elRect.top - vpRect.top + elRect.height / 2;
-    this.scale = 2.2;
+    this.scale = 1.65;
     this.tx = vpRect.width / 2 - cx * this.scale;
     this.ty = vpRect.height / 2 - cy * this.scale;
     this.#applyTransform();
@@ -375,7 +413,7 @@ export class LouvreMapWidget {
     const vpRect = this.viewport.getBoundingClientRect();
     const cx = vpRect.width / 2;
     const cy = vpRect.height / 2;
-    const nextScale = Math.max(0.85, Math.min(5.0, this.scale * factor));
+    const nextScale = Math.max(0.85, Math.min(4.5, this.scale * factor));
     const ratio = nextScale / this.scale;
     this.tx = cx - (cx - this.tx) * ratio;
     this.ty = cy - (cy - this.ty) * ratio;
@@ -388,15 +426,13 @@ export class LouvreMapWidget {
   }
 
   #bindPanZoom(vp) {
-    let capturedPtrId = null;
-
-    // Delegated click handler on transformLayer — works cleanly because we do NOT
-    // call setPointerCapture on pointerdown (which previously retargeted clicks onto vp!).
+    // Delegated click handler on transformLayer so every room rect tap succeeds cleanly
     this.transformLayer.addEventListener("click", (ev) => {
       if (this.dragMoved) return;
-      const shape = ev.target && typeof ev.target.closest === "function"
-        ? ev.target.closest("[data-name]")
-        : null;
+      const shape =
+        ev.target && typeof ev.target.closest === "function"
+          ? ev.target.closest("[data-name]")
+          : null;
       if (!shape) return;
       const key = shape.getAttribute("data-name");
       if (!key || !this.ctx.catalog.getRoomByKey(key)) return;
@@ -405,16 +441,15 @@ export class LouvreMapWidget {
     });
 
     vp.addEventListener("pointerdown", (ev) => {
-      // Ignore clicks on floating zoom buttons
-      if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".map-float-controls")) {
-        return;
-      }
+      if (ev.target?.closest?.(".map-float-controls, button")) return;
+      if (ev.pointerType === "mouse" && ev.button !== 0) return;
       this.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
       if (this.pointers.size === 1) {
         this.dragging = true;
         this.dragMoved = false;
+        this.startPt = { x: ev.clientX, y: ev.clientY };
         this.lastPt = { x: ev.clientX, y: ev.clientY };
-        this.downPt = { x: ev.clientX, y: ev.clientY };
+        this.capturedPointerId = null;
       } else if (this.pointers.size === 2) {
         const [a, b] = Array.from(this.pointers.values());
         this.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
@@ -436,46 +471,45 @@ export class LouvreMapWidget {
         return;
       }
 
-      if (!this.dragging || !this.lastPt) return;
+      if (!this.dragging || !this.lastPt || !this.startPt) return;
+      const totalMoved = Math.hypot(ev.clientX - this.startPt.x, ev.clientY - this.startPt.y);
+      if (!this.dragMoved && totalMoved > 4) {
+        this.dragMoved = true;
+        try {
+          vp.setPointerCapture(ev.pointerId);
+          this.capturedPointerId = ev.pointerId;
+        } catch (_err) {
+          // Ignore environments where pointer capture is unavailable
+        }
+      }
+      if (!this.dragMoved) return;
       const dx = ev.clientX - this.lastPt.x;
       const dy = ev.clientY - this.lastPt.y;
-      const totalMoved = this.downPt
-        ? Math.hypot(ev.clientX - this.downPt.x, ev.clientY - this.downPt.y)
-        : Math.hypot(dx, dy);
-      if (totalMoved > 6) {
-        if (!this.dragMoved) {
-          this.dragMoved = true;
-          try {
-            vp.setPointerCapture(ev.pointerId);
-            capturedPtrId = ev.pointerId;
-          } catch (_e) {
-            // Ignore
-          }
-        }
-        this.tx += dx;
-        this.ty += dy;
-        this.lastPt = { x: ev.clientX, y: ev.clientY };
-        this.#applyTransform();
-      }
+      this.tx += dx;
+      this.ty += dy;
+      this.lastPt = { x: ev.clientX, y: ev.clientY };
+      this.#applyTransform();
     });
 
     const endPtr = (ev) => {
-      this.pointers.delete(ev.pointerId);
-      if (capturedPtrId === ev.pointerId) {
+      if (this.capturedPointerId === ev.pointerId) {
         try {
-          vp.releasePointerCapture(ev.pointerId);
-        } catch (_e) {
+          if (vp.hasPointerCapture?.(ev.pointerId)) {
+            vp.releasePointerCapture(ev.pointerId);
+          }
+        } catch (_err) {
           // Ignore
         }
-        capturedPtrId = null;
+        this.capturedPointerId = null;
       }
+      this.pointers.delete(ev.pointerId);
       if (this.pointers.size === 0) {
         this.dragging = false;
+        this.startPt = null;
         this.lastPt = null;
-        this.downPt = null;
         window.setTimeout(() => {
           this.dragMoved = false;
-        }, 60);
+        }, 40);
       }
     };
     vp.addEventListener("pointerup", endPtr);

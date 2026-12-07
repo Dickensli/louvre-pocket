@@ -1,0 +1,29 @@
+Museum Pocket
+Copyright 2026 Museum Pocket Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Third-party museum metadata, floorplan maps, and public-domain media attributions:
+
+1. Musée du Louvre Collection Metadata & Visitor Floorplans
+   - Source: https://collections.louvre.fr (Musée du Louvre Open Data & visitor floorplan SVGs)
+   - License: French Etalab Open Licence 2.0 (compatible with CC BY 4.0)
+   - Attribution: "Musée du Louvre / collections.louvre.fr"
+
+2. Musée d'Orsay Structured Artwork Index & Original Schematic Maps
+   - Artwork Index Source: Wikidata (https://www.wikidata.org, Q23402)
+   - Artwork Index License: Creative Commons CC0 1.0 Universal (Public Domain Dedication)
+   - Floorplan Maps (`museums/orsay/maps/niveau*.svg`): Original architectural schematic
+     diagrams authored for Museum Pocket under Apache License 2.0.
+
+3. Artwork Preview Thumbnails
+   - Source: Wikimedia Commons (Public Domain / PD-Art two-dimensional artworks, plus
+     openly licensed CC-BY / CC-BY-SA museum architecture photos loaded dynamically from
+     upload.wikimedia.org / commons.wikimedia.org). No third-party image files are redistributed.
+
+4. Pre-generated Offline Audio Guides
+   - Synthesized from original bilingual educational scripts authored for Museum Pocket
+     using publicly available neural text-to-speech tools (edge-tts).
+
+5. Disclaimer
+   - Museum Pocket is an independent open-source project and is not affiliated with,
+     endorsed by, or officially connected to Musée du Louvre, Musée d'Orsay, or Google.

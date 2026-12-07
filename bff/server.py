@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Optional 3P BFF Proxy + Local Static Server for Louvre Pocket PWA (v2 — Gemini 4 + TTS).
+"""Optional Backend-for-Frontend (BFF) Proxy + Hardened Static Server for Museum Pocket PWA.
 
 Security design:
-- Binds strictly to 127.0.0.1 by default (override host only behind HTTPS reverse proxy).
+- Binds strictly to 127.0.0.1 by default (only override BFF_HOST behind a TLS reverse proxy).
 - Keeps GEMINI_API_KEY strictly server-side via environment variable (never exposed to browser).
-- Validates optional BFF_AUTH_TOKEN via Authorization Bearer header or WebSocket subprotocol.
+- Validates optional BFF_AUTH_TOKEN in constant time via Authorization Bearer header or WS subprotocol.
+- Enforces strict CORS allowlist (never '*'), security headers (CSP, X-Frame-Options, nosniff,
+  Referrer-Policy, Permissions-Policy), per-IP rate limiting on all /api/* AI endpoints, and an
+  explicit allowlist for static web assets (blocks dotfiles, .git, bff/, and scripts/).
 - Implements:
     * GET  /api/health -> strict JSON {"ok": true} for captive-portal detection
     * POST /api/snap   -> Gemini 4 Hydrogen typing + multi-photo + per-artwork history Q&A
     * POST /api/tts    -> Gemini 3.8 Flash TTS studio-quality bilingual speech (24kHz WAV)
+    * POST /api/voices -> Optional Gemini Voices API proxy (Voice Replication)
     * WS   /ws/live    -> Gemini 4 Live BidiGenerateContent bidirectional proxy
 
 Usage:
@@ -18,6 +22,8 @@ Usage:
 """
 import asyncio
 import base64
+import hmac
+import logging
 import os
 import struct
 import time
@@ -25,6 +31,9 @@ import urllib.parse
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+LOGGER = logging.getLogger("museum-pocket-bff")
 
 ROOT = Path(__file__).resolve().parent.parent
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -48,12 +57,35 @@ ALLOWED_ORIGINS = {
     if o.strip()
 }
 
+# Only explicitly allowlisted static web root files and directories are ever served
+PUBLIC_STATIC_FILES = {"index.html", "manifest.webmanifest", "sw.js"}
+PUBLIC_STATIC_DIRS = {"src", "assets", "museums"}
+ALLOWED_WS_SUBPROTOCOLS = {"museum-bff.v1", "louvre-bff.v1", "orsay-bff.v1"}
+
+CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'; "
+    "img-src 'self' data: blob: https://upload.wikimedia.org https://commons.wikimedia.org https://thumb.wikimedia.org; "
+    "media-src 'self' blob: data:; "
+    "connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com "
+    "http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*;"
+)
+
 # Simple in-memory IP rate limit for HTTP AI endpoints (30 req/min)
-_RATE_WINDOW = {}
+_RATE_WINDOW: dict[str, list[float]] = {}
 
 
 def _check_rate_limit(peer: str, limit: int = 30) -> bool:
     now = time.monotonic()
+    # Periodically evict stale peer entries to prevent unbounded memory growth
+    if len(_RATE_WINDOW) > 512:
+        for k in [key for key, ts in _RATE_WINDOW.items() if not ts or now - ts[-1] >= 60.0]:
+            _RATE_WINDOW.pop(k, None)
     hits = [t for t in _RATE_WINDOW.get(peer, []) if now - t < 60.0]
     if len(hits) >= limit:
         _RATE_WINDOW[peer] = hits
@@ -63,7 +95,7 @@ def _check_rate_limit(peer: str, limit: int = 30) -> bool:
     return True
 
 
-def _cors_headers(request: web.Request) -> dict:
+def _cors_headers(request: web.Request) -> dict[str, str]:
     origin = request.headers.get("Origin", "")
     if origin and origin in ALLOWED_ORIGINS:
         return {
@@ -79,17 +111,18 @@ def _is_authorized_http(request: web.Request) -> bool:
     if not BFF_AUTH_TOKEN:
         return True
     auth = request.headers.get("Authorization", "")
-    return auth == f"Bearer {BFF_AUTH_TOKEN}"
+    return hmac.compare_digest(auth, f"Bearer {BFF_AUTH_TOKEN}")
 
 
 def _is_authorized_ws(request: web.Request) -> tuple[bool, str | None]:
     raw_protos = request.headers.get("Sec-WebSocket-Protocol", "")
     protos = [p.strip() for p in raw_protos.split(",") if p.strip()]
-    selected = "louvre-bff.v1" if "louvre-bff.v1" in protos else None
+    selected = next((p for p in protos if p in ALLOWED_WS_SUBPROTOCOLS), None)
     if not BFF_AUTH_TOKEN:
         return True, selected
     expected = f"bearer.{BFF_AUTH_TOKEN}"
-    return (expected in protos), selected
+    ok = any(hmac.compare_digest(p, expected) for p in protos)
+    return ok, selected
 
 
 def _pcm24k_to_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
@@ -112,6 +145,27 @@ def _pcm24k_to_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
     return header + pcm_bytes
 
 
+@web.middleware
+async def security_headers_middleware(request: web.Request, handler):
+    if request.method not in ("GET", "POST", "OPTIONS", "HEAD"):
+        return web.json_response({"ok": False, "error": "Method not allowed"}, status=405)
+    try:
+        resp = await handler(request)
+    except web.HTTPException as exc:
+        resp = exc
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(self), microphone=(self), geolocation=(self)",
+    )
+    resp.headers.setdefault("Content-Security-Policy", CSP_HEADER)
+    if request.path.startswith("/api/"):
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
 async def handle_options(request: web.Request) -> web.Response:
     return web.Response(status=204, headers=_cors_headers(request))
 
@@ -120,6 +174,7 @@ async def handle_health(request: web.Request) -> web.Response:
     payload = {
         "ok": True,
         "mode": "3p-bff",
+        "app": "museum-pocket",
         "liveReady": bool(GEMINI_API_KEY),
         "snapModel": SNAP_MODEL,
         "ttsModel": TTS_MODEL,
@@ -148,7 +203,7 @@ async def handle_snap(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400, headers=headers)
 
     prompt = str(body.get("prompt") or "").strip()[:1200]
-    sys_inst = str(body.get("systemInstruction") or "").strip()[:4500]
+    sys_inst = str(body.get("systemInstruction") or "").strip()[:4800]
     images = []
     if isinstance(body.get("imagesBase64"), list):
         images.extend(str(x).strip() for x in body["imagesBase64"][:3] if x)
@@ -169,7 +224,7 @@ async def handle_snap(request: web.Request) -> web.Response:
                 history.append({"role": role, "parts": [{"text": txt}]})
 
     user_parts = [{"inlineData": {"mimeType": "image/jpeg", "data": b64}} for b64 in images[:3]]
-    user_parts.append({"text": prompt or "请简要介绍这件卢浮宫展品的核心看点。"})
+    user_parts.append({"text": prompt or "Please highlight two visual details in this museum artwork."})
 
     upstream_body = {
         "contents": [*history, {"role": "user", "parts": user_parts}],
@@ -187,6 +242,7 @@ async def handle_snap(request: web.Request) -> web.Response:
             json=upstream_body,
         ) as resp:
             if resp.status != 200:
+                LOGGER.warning("Upstream /api/snap error status=%s", resp.status)
                 return web.json_response(
                     {"ok": False, "error": f"Upstream returned {resp.status}"},
                     status=502,
@@ -260,6 +316,7 @@ async def handle_tts(request: web.Request) -> web.Response:
             json=upstream_body,
         ) as resp:
             if resp.status != 200:
+                LOGGER.warning("Upstream /api/tts error status=%s", resp.status)
                 return web.json_response(
                     {"ok": False, "error": f"Upstream TTS returned {resp.status}"},
                     status=502,
@@ -297,6 +354,9 @@ async def handle_voices(request: web.Request) -> web.Response:
             status=503,
             headers=headers,
         )
+    peer = request.remote or "127.0.0.1"
+    if not _check_rate_limit(peer, limit=10):
+        return web.json_response({"ok": False, "error": "Rate limit exceeded"}, status=429, headers=headers)
     try:
         body = await request.json()
     except Exception:
@@ -309,16 +369,36 @@ async def handle_voices(request: web.Request) -> web.Response:
             headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
             json=body,
         ) as resp:
+            if resp.status >= 400:
+                LOGGER.warning("Upstream /api/voices error status=%s", resp.status)
+                return web.json_response(
+                    {"ok": False, "error": f"Upstream Voices API returned {resp.status}"},
+                    status=502 if resp.status >= 500 else resp.status,
+                    headers=headers,
+                )
             data = await resp.json()
             return web.json_response(data, status=resp.status, headers=headers)
 
 
 async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
+    # Enforce strict Origin allowlist to prevent Cross-Site WebSocket Hijacking (CSWSH)
+    origin = request.headers.get("Origin", "").strip()
+    if not origin or origin not in ALLOWED_ORIGINS:
+        raise web.HTTPForbidden(text="Disallowed WebSocket Origin")
+
+    peer = request.remote or "127.0.0.1"
+    if not _check_rate_limit(peer, limit=15):
+        raise web.HTTPTooManyRequests(text="Rate limit exceeded")
+
     ok_auth, selected_proto = _is_authorized_ws(request)
     if not ok_auth or not GEMINI_API_KEY:
         raise web.HTTPUnauthorized(text="Missing authorization or server API key")
 
-    client_ws = web.WebSocketResponse(heartbeat=20.0, protocols=[selected_proto] if selected_proto else ())
+    client_ws = web.WebSocketResponse(
+        heartbeat=20.0,
+        max_msg_size=1_500_000,
+        protocols=[selected_proto] if selected_proto else (),
+    )
     await client_ws.prepare(request)
 
     upstream_url = f"{PUBLIC_GEMINI_WS}?key={urllib.parse.quote(GEMINI_API_KEY)}"
@@ -343,7 +423,7 @@ async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
                         elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
                             break
 
-                done, pending = await asyncio.wait(
+                _done, pending = await asyncio.wait(
                     [asyncio.create_task(c2u()), asyncio.create_task(u2c())],
                     return_when=asyncio.FIRST_COMPLETED,
                 )
@@ -355,25 +435,67 @@ async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
     return client_ws
 
 
+def _resolve_safe_static(rel_path: str) -> Path | None:
+    clean = urllib.parse.unquote(rel_path).lstrip("/")
+    if not clean:
+        clean = "index.html"
+    parts = Path(clean).parts
+    if not parts or any(p in ("..", ".", "") or p.startswith(".") for p in parts):
+        return None
+    if len(parts) == 1:
+        if parts[0] not in PUBLIC_STATIC_FILES:
+            return None
+    elif parts[0] not in PUBLIC_STATIC_DIRS:
+        return None
+
+    candidate = (ROOT / clean).resolve()
+    root_resolved = ROOT.resolve()
+    # Strict trailing-separator boundary check against traversal & prefix bypasses
+    if not str(candidate).startswith(str(root_resolved) + os.sep):
+        return None
+    if not candidate.is_file():
+        return None
+    return candidate
+
+
+async def handle_static(request: web.Request) -> web.StreamResponse:
+    rel = request.match_info.get("path", "")
+    target = _resolve_safe_static(rel)
+    if not target:
+        raise web.HTTPNotFound(text="Not Found")
+    return web.FileResponse(target)
+
+
 def create_app() -> web.Application:
-    app = web.Application(client_max_size=12 * 1024 * 1024)
+    app = web.Application(
+        client_max_size=12 * 1024 * 1024,
+        middlewares=[security_headers_middleware],
+    )
     app.router.add_route("OPTIONS", "/api/{tail:.*}", handle_options)
     app.router.add_get("/api/health", handle_health)
     app.router.add_post("/api/snap", handle_snap)
     app.router.add_post("/api/tts", handle_tts)
     app.router.add_post("/api/voices", handle_voices)
     app.router.add_get("/ws/live", handle_ws_live)
-
-    async def serve_index(_req: web.Request):
-        return web.FileResponse(ROOT / "index.html")
-
-    app.router.add_get("/", serve_index)
-    app.router.add_static("/", ROOT, show_index=False)
+    app.router.add_get("/", handle_static)
+    app.router.add_get("/{path:.+}", handle_static)
     return app
 
 
 if __name__ == "__main__":
     host = os.environ.get("BFF_HOST", "127.0.0.1")
     port = int(os.environ.get("BFF_PORT", "8787"))
-    print(f"Louvre Pocket 3P BFF v2 listening on http://{host}:{port} (liveReady={bool(GEMINI_API_KEY)}, snap={SNAP_MODEL}, tts={TTS_MODEL})")
+    LOGGER.info(
+        "Museum Pocket BFF listening on http://%s:%d (liveReady=%s, snap=%s, tts=%s)",
+        host,
+        port,
+        bool(GEMINI_API_KEY),
+        SNAP_MODEL,
+        TTS_MODEL,
+    )
+    if GEMINI_API_KEY and not BFF_AUTH_TOKEN:
+        LOGGER.warning(
+            "BFF_AUTH_TOKEN is unset; only loopback origins in ALLOWED_ORIGINS may connect. "
+            "Set BFF_AUTH_TOKEN before exposing behind a reverse proxy."
+        )
     web.run_app(create_app(), host=host, port=port, print=None)

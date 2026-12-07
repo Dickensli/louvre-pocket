@@ -6,7 +6,7 @@ Accepts any phone/Mac voice memo format (.m4a, .mp3, .wav, .webm) and automatica
 resamples to 24kHz mono 16-bit PCM WAV before calling the Gemini Voices API.
 
 Requirements:
-  - Personal Google AI Studio Paid Tier 1+ API Key (GEMINI_API_KEY)
+  - Personal Google AI Studio API Key with Voice Replication eligibility (Tier 3)
   - source_audio : 10–30s clean natural recording of your voice
   - consent_audio: recording of you reciting the mandatory consent phrase verbatim:
       ZH: 我是此声音的拥有者并授权谷歌使用此声音创建语音合成模型

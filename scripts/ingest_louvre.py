@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ingests official Louvre museum room JSONs, 4-floor SVG maps, live Dec 2026
-gallery closures, and Wikimedia Commons public-domain thumbnails into ~/louvre-guide-pwa/data/.
+gallery closures, and Wikimedia Commons public-domain thumbnails into museums/louvre/data/.
 
 Data licenses:
 - Louvre textual catalog & room metadata: Etalab Open Licence 2.0 (Musée du Louvre, collections.louvre.fr)
@@ -15,8 +15,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"
-MAPS_DIR = ROOT / "assets" / "maps"
+DATA_DIR = ROOT / "museums" / "louvre" / "data"
+MAPS_DIR = ROOT / "museums" / "louvre" / "maps"
 UA = {"User-Agent": "LouvrePocketGuide/1.0 (personal museum PWA)"}
 
 LEVELS = ["-1", "0", "1", "2"]
@@ -240,7 +240,7 @@ def main():
     req = urllib.request.Request(
         sp_url,
         headers={
-            "User-Agent": "LouvrePocketGuide/1.0 (https://github.com/personal-louvre-pwa)",
+            "User-Agent": "MuseumPocket/1.0 (https://github.com/Dickensli/museum-pocket)",
             "Accept": "application/sparql-results+json",
         },
     )

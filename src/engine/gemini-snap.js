@@ -18,6 +18,7 @@ export async function askSnapQuestion({
   room,
   artwork,
   roomArtworks = [],
+  museumConfig = null,
   history = [],
   question,
   imagesBase64 = [],
@@ -42,12 +43,13 @@ export async function askSnapQuestion({
   const prompt =
     (question || "").trim() ||
     (prefs.langMode === "en"
-      ? "Identify what is in this photo inside this Louvre gallery and highlight 2 visual details I should look closely at right now."
+      ? `Identify what is in this photo inside this ${museumConfig?.nameEn || "museum"} gallery and highlight 2 visual details I should look closely at right now.`
       : "请结合画面告诉我眼前这件作品最值得用肉眼观察的 2 个细节和背后最有意思的故事。");
 
   const systemText = buildMuseumSystemInstruction(room, artwork, {
     langMode: prefs.langMode || "zh",
     roomArtworks,
+    museumConfig,
   });
 
   // Keep last 6 turns of THIS artwork's isolated chat history

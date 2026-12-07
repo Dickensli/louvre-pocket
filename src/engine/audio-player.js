@@ -61,8 +61,8 @@ export class OfflineAudioPlayer extends EventTarget {
     try {
       navigator.mediaSession.metadata = new window.MediaMetadata({
         title: lang === "en" ? art.titleEn || art.titleZh : art.titleZh || art.titleEn,
-        artist: `${lang === "en" ? art.artistEn || art.artist : art.artistZh || art.artist || "卢浮宫"} · Salle ${art.room}`,
-        album: `Louvre Pocket · ${tierLabel}`,
+        artist: `${lang === "en" ? art.artistEn || art.artist || "Curator" : art.artistZh || art.artist || "馆藏讲解"} · Salle ${art.room}`,
+        album: `Museum Pocket · ${tierLabel}`,
       });
     } catch (_err) {
       // Ignore
@@ -110,7 +110,7 @@ export class OfflineAudioPlayer extends EventTarget {
     // 1) Pre-generated offline MP3 for full guide (works 100% offline & lock-screen safe!)
     const prebuiltUrl = this.currentLang === "en" ? art.audioUrlEn : art.audioUrl;
     if (tier === "full" && prebuiltUrl) {
-      this.#playAudioSrc(prebuiltUrl, false);
+      this.#playAudioSrc(prebuiltUrl, false, myGen);
       return;
     }
 
@@ -123,7 +123,8 @@ export class OfflineAudioPlayer extends EventTarget {
       this.currentSubtitle = `Salle ${art.room} · Gemini 真人语音准备中...`;
       this.#emit();
       const activeVoice = (prefs.customVoiceId || "").trim() || prefs.voiceName || "Leda";
-      const cacheKey = `${art.ark || art.id}:${this.currentLang}:${tier}:${activeVoice}`;
+      const mid = prefs.activeMuseumId || "museum";
+      const cacheKey = `${mid}:${art.ark || art.id}:${this.currentLang}:${tier}:${activeVoice}`;
       const res = await synthesizeGeminiTts({
         prefs,
         text: fullText,
@@ -137,7 +138,7 @@ export class OfflineAudioPlayer extends EventTarget {
       this.loading = false;
       if (res.ok && res.blobUrl) {
         this.currentSubtitle = `Salle ${art.room} · ${tierLabel} (Gemini TTS${res.cached ? " 缓存" : ""})`;
-        this.#playAudioSrc(res.blobUrl, true);
+        this.#playAudioSrc(res.blobUrl, true, myGen);
         return;
       }
     }
@@ -181,7 +182,7 @@ export class OfflineAudioPlayer extends EventTarget {
     this.#speakSegments([text], useLang);
   }
 
-  #playAudioSrc(src, isBlob) {
+  #playAudioSrc(src, isBlob, expectedGen = this.speechGen) {
     this.#revokeBlob();
     if (isBlob) this.activeBlobUrl = src;
     this.usingSpeech = false;
@@ -192,6 +193,8 @@ export class OfflineAudioPlayer extends EventTarget {
     this.loading = false;
     this.#emit();
     this.audioEl.play().catch(() => {
+      // Ignore AbortError caused by explicit stop() or museum switch
+      if (expectedGen !== this.speechGen || !this.playing) return;
       if (this.currentArtwork && (this.currentArtwork.hook || this.currentArtwork.hookEn)) {
         this.#speakSegments(
           this.#buildSegments(this.currentArtwork, this.currentTier, this.currentLang),

@@ -13,7 +13,7 @@ Tests the entire v2 Louvre Pocket PWA end-to-end in a real browser without an AP
 
 Usage:
   python3 scripts/mock_bff_server.py
-  Open http://127.0.0.1:8790/?sim=1
+  Open http://127.0.0.1:8792/?sim=1
 """
 import asyncio
 import base64
@@ -29,7 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HOST = os.environ.get("MOCK_HOST", "127.0.0.1")
-PORT = int(os.environ.get("MOCK_PORT", "8790"))
+PORT = int(os.environ.get("MOCK_PORT", "8792"))
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 STATE = {
@@ -146,6 +146,8 @@ def build_curator_reply(prompt: str, has_image: bool, room_ctx: str, thinking_le
     q = (prompt or "").strip()
     if "705" in q or "阿波罗" in q or "珠宝" in q:
         return f"{img_note}2026 年实况提醒：705 室阿波罗长廊已撤除王室珠宝展柜，现在最值得抬头看路易十四镀金灰泥拱顶与德拉克洛瓦的《阿波罗斩杀巨蟒》。{ctx_note}"
+    if "卡耶博特" in q or "林荫大道" in q or "奥赛" in room_ctx or "32" in room_ctx:
+        return f"{img_note}你正看着奥赛 32 室 2026/12 新挂法国国宝《从高处俯瞰林荫大道》！① 垂直俯拍几乎取消地平线，把巴黎行人和礼帽压成几何圆点；② 同期《煎饼磨坊的舞会》借展伦敦国家美术馆，今天主角就在这幅卡耶博特与德加《小舞者》上。{ctx_note}"
     if "蒙娜丽莎" in q or "711" in q or "微笑" in q or "Mona Lisa" in q or "711" in room_ctx:
         return f"{img_note}你正对着 711 室焦点《蒙娜丽莎》！凑近看嘴角与眼角的明暗过渡——达·芬奇用几十层半透明薄釉做出「渐隐法」(Sfumato)，余光扫过时微笑会更明显；转身 180 度就是委罗内塞巨画《迦拿的婚礼》。{ctx_note}"
     if "维米尔" in q or "837" in q or "花边" in q:
@@ -193,7 +195,11 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
     key = headers.get("sec-websocket-key", "")
     accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode()).digest()).decode()
     raw_protos = headers.get("sec-websocket-protocol", "")
-    proto_line = "Sec-WebSocket-Protocol: louvre-bff.v1\r\n" if "louvre-bff.v1" in raw_protos else ""
+    selected = next(
+        (p for p in ("museum-bff.v1", "louvre-bff.v1", "orsay-bff.v1") if p in raw_protos),
+        "",
+    )
+    proto_line = f"Sec-WebSocket-Protocol: {selected}\r\n" if selected else ""
 
     handshake = (
         "HTTP/1.1 101 Switching Protocols\r\n"
@@ -333,10 +339,18 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 headers[k.strip().lower()] = v.strip()
 
         if path == "/ws/live" and headers.get("upgrade", "").lower() == "websocket":
+            origin = headers.get("origin", "")
+            allowed_ws_origins = {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
+            if origin and origin not in allowed_ws_origins:
+                await send_http(writer, 403, "text/plain", b"Disallowed Origin")
+                return
             await handle_ws(reader, writer, headers)
             return
 
         content_len = int(headers.get("content-length", "0") or "0")
+        if content_len < 0 or content_len > 12 * 1024 * 1024:
+            await send_http(writer, 413, "text/plain", b"Payload Too Large")
+            return
         body = await reader.readexactly(content_len) if content_len > 0 else b""
 
         if method == "OPTIONS":
@@ -459,10 +473,20 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             )
             return
 
-        # Serve static PWA files safely inside ROOT
+        # Serve static PWA files strictly from allowlisted web assets (blocks dotfiles, .git, bff/, scripts/)
         rel = "index.html" if path in ("/", "") else path.lstrip("/")
-        target = (ROOT / rel).resolve()
-        if not str(target).startswith(str(ROOT.resolve())) or not target.is_file():
+        parts = Path(rel).parts
+        allowed_files = {"index.html", "manifest.webmanifest", "sw.js"}
+        allowed_dirs = {"src", "assets", "museums"}
+        ok_part = bool(parts) and not any(p in ("..", ".", "") or p.startswith(".") for p in parts)
+        if ok_part:
+            ok_part = (parts[0] in allowed_files) if len(parts) == 1 else (parts[0] in allowed_dirs)
+        target = (ROOT / rel).resolve() if ok_part else None
+        if (
+            not target
+            or not str(target).startswith(str(ROOT.resolve()) + os.sep)
+            or not target.is_file()
+        ):
             await send_http(writer, 404, "text/plain", b"Not Found")
             return
         mime, _ = mimetypes.guess_type(str(target))
@@ -486,7 +510,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
 async def main():
     server = await asyncio.start_server(handle_client, HOST, PORT)
-    print(f"Louvre Pocket Mock Gemini 4 Live + TTS + Fault Server ready at http://{HOST}:{PORT}/?sim=1")
+    print(f"Museum Pocket Mock Gemini 4 Live + TTS + Fault Server ready at http://{HOST}:{PORT}/?sim=1")
     async with server:
         await server.serve_forever()
 

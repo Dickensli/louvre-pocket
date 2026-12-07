@@ -79,7 +79,7 @@ export class WalkStageView {
     const art = this.getActiveArtwork();
     if (art?.id) return art.id;
     const room = this.ctx.positioning.getRoom();
-    return `room-${room?.room || "703"}`;
+    return `room-${room?.room || this.ctx.museum?.defaultRoom || "0"}`;
   }
 
   selectArtwork(artId) {
@@ -112,6 +112,15 @@ export class WalkStageView {
     this.liveSubtitle = "";
     this.liveUserText = "";
     this.render();
+  }
+
+  resetForMuseum() {
+    this.roomCatalogCache.clear();
+    this.closeCameraInline();
+    this.chatOpen = false;
+    this.onRoomChanged();
+    this.renderChatSheet();
+    this.renderDock();
   }
 
   openChatSheet() {
@@ -264,22 +273,50 @@ export class WalkStageView {
     const allRoomArts = this.ctx.catalog.getMasterpiecesInRoom(room.room);
     const nearbyRooms = this.ctx.catalog.getNearbyRooms(room.room, 6);
 
-    // 1) Consolidated Room Card (NO duplicate 选厅 / 拍画 buttons!)
+    // 1) Consolidated Room Card (with sleek 1-tap museum switcher chip)
+    const activeMuseum = this.ctx.museum;
+    const museums = this.ctx.registry?.listMuseums?.() || [];
+    const museumChip =
+      museums.length > 1
+        ? el(
+            "button",
+            {
+              class: "pill-btn pill-btn-sm pill-btn-ghost museum-inline-chip",
+              type: "button",
+              title: "切换博物馆",
+              onClick: () => this.ctx.openLocator("map"),
+            },
+            [`${activeMuseum?.badge || "🏛️"} ${activeMuseum?.shortTitleZh || activeMuseum?.nameZh || "博物馆"} ⇄`]
+          )
+        : null;
+
     const roomChildren = [
       el("div", { class: "room-bar-top" }, [
-        el("div", { style: { minWidth: "0" } }, [
+        el("div", { style: { minWidth: "0", flex: "1 1 auto" } }, [
           el("div", {
             class: "section-eyebrow",
-            text: `${room.wing} · L${room.level} · Salle ${room.room}${isClosed ? " · 2026 闭馆" : ""}`,
+            text: `${room.wing} · L${room.level} · Salle ${room.room}${isClosed ? " · 闭馆" : ""}`,
           }),
-          el("h1", { class: "serif-title room-bar-title", text: room.name }),
+          el("h1", { class: "serif-title room-bar-title", text: room.nameZh || room.name }),
           el("div", {
             class: "room-bar-sub",
-            text: isClosed
-              ? "该展厅 2026 年 12 月闭馆，请点下方路线或相邻开放厅继续逛"
-              : `本厅在展 ${room.count} 件藏品 · 精讲 ${allRoomArts.length} 件`,
+            text: (() => {
+              if (isClosed) return "该展厅当前闭馆，请点下方路线或相邻开放厅继续逛";
+              const onView = allRoomArts.filter((a) => a.availability2026?.status !== "on_loan").length;
+              const loaned = allRoomArts.length - onView;
+              return loaned > 0
+                ? `本厅精讲在馆 ${onView} 件（另有 ${loaned} 件同期借展不在馆）`
+                : `本厅藏品约 ${room.count || allRoomArts.length} 件 · 精讲在馆 ${onView} 件`;
+            })(),
           }),
+          room.dec2026Exhibition
+            ? el("div", {
+                class: `dec2026-banner ${room.status === "special" ? "is-special" : ""}`,
+                text: `${room.status === "new2026" ? "🔥" : "⭐"} ${room.dec2026Exhibition}`,
+              })
+            : null,
         ]),
+        museumChip,
       ]),
     ];
 
@@ -353,7 +390,7 @@ export class WalkStageView {
     const { currentStop, nextStop, totalStops } = info;
     const label = currentStop
       ? `🧭 路线 ${currentStop.step}/${totalStops} · 下一站：Salle ${nextStop.room} ${nextStop.title}`
-      : `🧭 3h 推荐下一站：Salle ${nextStop.room} ${nextStop.title} (${nextStop.wing} L${nextStop.level})`;
+      : `🧭 推荐下一站：Salle ${nextStop.room} ${nextStop.title} (${nextStop.wing} L${nextStop.level})`;
 
     const box = el("div", { class: "route-hint-box" }, [
       el(
@@ -412,7 +449,7 @@ export class WalkStageView {
                 type: "button",
                 onClick: () => this.ctx.openRouteDrawer("tour"),
               },
-              ["查看全程 15 站"]
+              [`查看全程 ${totalStops} 站`]
             ),
           ]),
         ])
@@ -439,7 +476,7 @@ export class WalkStageView {
               type: "button",
               onClick: () => this.ctx.openRouteDrawer("tour"),
             },
-            ["打开 3h 开放路线"]
+            ["打开精选路线"]
           ),
         ])
       );
@@ -473,7 +510,7 @@ export class WalkStageView {
               el(
                 "button",
                 {
-                  class: `art-thumb-card ${art.id === current.id ? "active" : ""}`,
+                  class: `art-thumb-card ${art.id === current.id ? "active" : ""} ${art.availability2026?.status === "on_loan" ? "is-loaned" : ""}`,
                   type: "button",
                   onClick: () => {
                     this.selectedArtworkId = art.id;
@@ -498,7 +535,13 @@ export class WalkStageView {
                       loading: "lazy",
                     }),
                     el("span", { class: "art-thumb-idx", text: `#${idx + 1}` }),
-                    art.audioUrl ? el("span", { class: "art-thumb-audio-tag", text: "HD" }) : null,
+                    el("div", { class: "art-thumb-badges" }, [
+                      art.isDec2026Special ? el("span", { class: "art-thumb-special-tag", text: "2026" }) : null,
+                      art.audioUrl ? el("span", { class: "art-thumb-audio-tag", style: { position: "static" }, text: "HD" }) : null,
+                    ]),
+                    art.availability2026?.status === "on_loan"
+                      ? el("span", { class: "art-thumb-loan-tag", text: "✈️ 借展" })
+                      : null,
                   ]),
                   el("div", { class: "art-thumb-caption" }, [
                     el("div", {
@@ -589,7 +632,24 @@ export class WalkStageView {
         : `下一热点：${(nextHighlight.artwork.titleZh || nextHighlight.artwork.titleEn).slice(0, 8)} (${nextHighlight.artwork.room}室) →`
       : null;
 
+    const avail = art.availability2026;
+    const loanAlert =
+      avail && (avail.status === "on_loan" || avail.status === "verify_loan")
+        ? el("div", { class: `loan-alert-card ${avail.status === "verify_loan" ? "is-verify" : ""}` }, [
+            el("div", {
+              class: "loan-alert-title",
+              text: `${avail.badge || "⚠️ 借展提醒"} · ${avail.destination || ""}（${avail.dates || ""}）`,
+            }),
+            avail.tip ? el("div", { class: "loan-alert-tip", text: avail.tip }) : null,
+          ])
+        : avail?.tip
+        ? el("div", { class: "dec2026-banner is-special", style: { marginBottom: "10px", marginTop: "0" }, text: `${avail.badge} · ${avail.tip}` })
+        : art.specialBadge
+        ? el("div", { class: "dec2026-banner", style: { marginBottom: "10px", marginTop: "0" }, text: art.specialBadge })
+        : null;
+
     return el("article", { class: "card" }, [
+      loanAlert,
       media,
       activeSpot
         ? el("div", { class: "hotspot-callout" }, [
@@ -740,7 +800,7 @@ export class WalkStageView {
 
   #renderCatalogFallbackCard(room, filterQ) {
     const listHost = el("div", { class: "search-result-list" }, [
-      el("div", { class: "field-hint", text: "正在读取本厅官方 26,813 藏品名录..." }),
+      el("div", { class: "field-hint", text: `正在读取本厅馆藏名录（全馆 ${this.ctx.museum?.totalCatalogLabel || ""} 件）...` }),
     ]);
 
     const fillRows = (rows) => {
@@ -800,11 +860,13 @@ export class WalkStageView {
       }
     };
 
+    const opMuseumId = this.ctx.museum?.id || "";
     const cached = this.roomCatalogCache.get(room.room);
     if (cached) {
       fillRows(cached);
     } else {
       this.ctx.catalog.getCatalogEntriesForRoom(room.room, 80).then((rows) => {
+        if ((this.ctx.museum?.id || "") !== opMuseumId) return;
         this.roomCatalogCache.set(room.room, rows);
         fillRows(rows);
       });
@@ -943,7 +1005,7 @@ export class WalkStageView {
           class: "chat-empty-hint",
           text:
             prefs.execMode === "local"
-              ? `当前为【本地离线模式】：点左下角 📷 可离线识图跳进画作主界面，或在下方直接输入关键词搜索本作品与全馆 26,813 件藏品。`
+              ? `当前为【本地离线模式】：点左下角 📷 可离线识图跳进画作主界面，或在下方直接输入关键词搜索本作品与全馆 ${this.ctx.museum?.totalCatalogLabel || ""} 件藏品。`
               : `已独立绑定《${artLabel}》档案（主键 ${chatKey}）。直接打字、点 🎤 语音转文字、发图，或点右下角 🎙️ Live 连续自由对话，全部记录会无缝接续在这里。`,
         })
       );

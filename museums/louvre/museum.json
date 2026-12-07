@@ -1,0 +1,194 @@
+{
+  "schemaVersion": 1,
+  "id": "louvre",
+  "badge": "🏛️",
+  "nameZh": "卢浮宫",
+  "nameEn": "Musée du Louvre",
+  "shortTitleZh": "卢浮宫",
+  "shortTitleEn": "Louvre",
+  "city": "Paris",
+  "basePath": "./museums/louvre",
+  "defaultRoom": "703",
+  "defaultRoomKey": "343010",
+  "defaultLevel": "1",
+  "totalCatalogLabel": "26,912",
+  "routePillLabelZh": "3h路线",
+  "routePillLabelEn": "3h Tour",
+  "routeTabLabelZh": "🧭 3h 精选路线",
+  "routeModalTitleZh": "卢浮宫 · 3 小时精选路线",
+  "mapTabLabelZh": "🗺️ 点4层平面图",
+  "keypadTabLabelZh": "🔢 敲3位厅号",
+  "keypadHintEmpty": "抬头看展厅门框上方 3 位数字（如 711、345、227）",
+  "keypadHintNotFound": "未查到该厅号，请核对门框上方 3 位数字",
+  "keypadMinDigits": 3,
+  "architectureRulesTitle": "卢浮宫建筑防迷路铁律",
+  "levels": [
+    {
+      "id": "-1",
+      "label": "-1 层",
+      "labelEn": "Level -1",
+      "svg": "maps/niveau-1.svg"
+    },
+    {
+      "id": "0",
+      "label": "0 层",
+      "labelEn": "Level 0",
+      "svg": "maps/niveau0.svg"
+    },
+    {
+      "id": "1",
+      "label": "1 层",
+      "labelEn": "Level 1",
+      "svg": "maps/niveau1.svg"
+    },
+    {
+      "id": "2",
+      "label": "2 层",
+      "labelEn": "Level 2",
+      "svg": "maps/niveau2.svg"
+    }
+  ],
+  "mapConfig": {
+    "svgClass": "louvre-svg",
+    "labelLayerId": "louvre-injected-labels",
+    "minLabelSize": 5,
+    "legend": [
+      {
+        "dotClass": "legend-current",
+        "label": "当前厅"
+      },
+      {
+        "dotClass": "legend-tour",
+        "label": "3h 路线"
+      },
+      {
+        "dotClass": "legend-advisory",
+        "label": "展厅提示(700/705)"
+      },
+      {
+        "dotClass": "legend-closed",
+        "label": "临时闭馆"
+      }
+    ]
+  },
+  "gps": {
+    "center": {
+      "lat": 48.860611,
+      "lon": 2.337644
+    },
+    "radiusMeters": 600,
+    "outsideHint": "当前距离卢浮宫约 {distance}m（尚未到馆），可先用静态地图或快捷展厅预习。",
+    "anchors": [
+      {
+        "wing": "Denon",
+        "label": "Denon 德农馆（南翼）",
+        "lat": 48.86005,
+        "lon": 2.33595,
+        "quickRooms": [
+          "703",
+          "705",
+          "710",
+          "711",
+          "702",
+          "700",
+          "403"
+        ]
+      },
+      {
+        "wing": "Sully",
+        "label": "Sully 叙利馆（东侧方庭）",
+        "lat": 48.86058,
+        "lon": 2.33872,
+        "quickRooms": [
+          "345",
+          "348",
+          "338",
+          "635",
+          "912"
+        ]
+      },
+      {
+        "wing": "Richelieu",
+        "label": "Richelieu 黎塞留馆（北翼）",
+        "lat": 48.86152,
+        "lon": 2.33645,
+        "quickRooms": [
+          "227",
+          "229",
+          "544",
+          "837",
+          "844",
+          "102"
+        ]
+      }
+    ],
+    "transitRules": [
+      {
+        "type": "wing_pair",
+        "wings": [
+          "Denon",
+          "Richelieu"
+        ],
+        "message": "跨馆提示：{fromWing} 与 {toWing} 在 0/1/2 层不直通，请先经 Sully（叙利馆）中转，或下到 -2 层拿破仑厅换扶梯。"
+      }
+    ]
+  },
+  "quickRooms": [
+    {
+      "room": "703",
+      "label": "703 胜利女神"
+    },
+    {
+      "room": "705",
+      "label": "705 阿波罗长廊"
+    },
+    {
+      "room": "711",
+      "label": "711 蒙娜丽莎"
+    },
+    {
+      "room": "702",
+      "label": "702 拿破仑加冕"
+    },
+    {
+      "room": "403",
+      "label": "403 爱神之吻"
+    },
+    {
+      "room": "345",
+      "label": "345 维纳斯"
+    },
+    {
+      "room": "635",
+      "label": "635 书吏"
+    },
+    {
+      "room": "227",
+      "label": "227 汉谟拉比"
+    },
+    {
+      "room": "229",
+      "label": "229 翼牛"
+    },
+    {
+      "room": "544",
+      "label": "544 拿破仑三世"
+    },
+    {
+      "room": "837",
+      "label": "837 维米尔"
+    }
+  ],
+  "promptConfig": {
+    "museumNameZh": "巴黎卢浮宫",
+    "museumNameEn": "Musée du Louvre, Paris",
+    "factSheet": "VERIFIED MUSÉE DU LOUVRE GALLERY NOTES (2026): Room 705 (Galerie d'Apollon) permanently removed all royal crown jewels and display cases following the October 2025 theft—it now showcases Louis XIV's 17th-century gilded vault and Delacroix's ceiling painting; never invent jewel display cases. Several Sully 2nd-floor rooms (e.g., 924-926) may be temporarily closed for structural works."
+  },
+  "simFixtures": {
+    "startRoom": "703",
+    "switchRoom": "711",
+    "switchRoomLabel": "Salle 711",
+    "sampleArtworkId": "010062370",
+    "sampleQuestion": "为什么蒙娜丽莎没有眉毛？"
+  }
+}

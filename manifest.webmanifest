@@ -1,39 +1,35 @@
 {
-  "name": "Louvre Pocket — 卢浮宫 AI/AR 导览",
-  "short_name": "Louvre Guide",
-  "description": "Offline-first solo museum guide & continuous AI/AR companion for the Musée du Louvre with official 4-floor SVG maps, 180 curator stories, and 26,813-artwork instant search.",
+  "name": "Museum Pocket · Offline-First AI/AR Museum Guide",
+  "short_name": "Museum Pocket",
+  "description": "Open-source offline-first solo AI/AR museum guide PWA supporting Louvre, Musée d'Orsay, and drop-in museum content packs with interactive floorplans, on-device visual recognition, bilingual audio stories, and Gemini 4 Live.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
-  "orientation": "any",
+  "orientation": "portrait-primary",
   "background_color": "#0A0C0F",
   "theme_color": "#0A0C0F",
   "lang": "zh-CN",
-  "categories": ["travel", "education", "lifestyle"],
   "icons": [
-    {
-      "src": "./assets/icons/icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
-    },
     {
       "src": "./assets/icons/icon-192.png",
       "sizes": "192x192",
-      "type": "image/png",
-      "purpose": "any"
+      "type": "image/png"
     },
     {
       "src": "./assets/icons/icon-512.png",
       "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any"
+      "type": "image/png"
     },
     {
       "src": "./assets/icons/icon-maskable-512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    },
+    {
+      "src": "./assets/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
     }
   ]
 }

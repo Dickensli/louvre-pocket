@@ -1,10 +1,10 @@
 /**
  * Pluggable Transport Adapter Abstraction (Gemini 4 Live + Gemini 4 Hydrogen + Gemini 3.8 Flash TTS).
  *
- * Keeps the GitHub-ready PWA 100% clean and transport-agnostic:
- * - "3p-direct": Browser -> public 3P Gemini v1beta WS & HTTPS endpoints (in-memory API key).
- * - "3p-bff":    Browser -> any compatible BFF proxy (default: bff/server.py on 127.0.0.1:8787)
- *                so API credentials stay strictly server-side.
+ * 100% public Gemini Developer API (`generativelanguage.googleapis.com`):
+ * - "3p-direct": Browser -> public Gemini v1beta WS & HTTPS endpoints (RAM-only user API key).
+ * - "3p-bff":    Browser -> self-hosted BFF proxy (`bff/server.py` on 127.0.0.1:8787)
+ *                so API keys stay strictly server-side.
  */
 
 import { getApiKeyInMemory, getProxyTokenInMemory } from "./storage.js";
@@ -19,36 +19,47 @@ const PUBLIC_GEMINI_VOICES =
   "https://generativelanguage.googleapis.com/v1beta/voices";
 
 /**
- * Builds a rich, artwork-grounded System Instruction (SI) tailored to the active room,
- * focused artwork dossier, other artworks in the same room (for camera recognition),
- * and user language preference (zh / en / bi).
+ * Builds a museum- and artwork-grounded System Instruction (SI) from the active
+ * Museum Content Pack's `promptConfig`, active room, focused artwork dossier (including
+ * loan/availability metadata when present), and room peer catalog.
  */
 export function buildMuseumSystemInstruction(
   room,
   artwork,
-  { langMode = "zh", roomArtworks = [] } = {}
+  { langMode = "zh", roomArtworks = [], museumConfig = null } = {}
 ) {
+  const museumZh = museumConfig?.promptConfig?.museumNameZh || museumConfig?.nameZh || "博物馆";
+  const museumEn = museumConfig?.promptConfig?.museumNameEn || museumConfig?.nameEn || "the museum";
+  const factSheet = museumConfig?.promptConfig?.factSheet || "";
+
   const langRule =
     langMode === "en"
-      ? "Respond in natural, vivid spoken English like a smart curator friend walking beside a solo visitor wearing earbuds."
+      ? `You are a warm, sharp art-historian friend guiding a solo visitor wearing earbuds through ${museumEn}. Respond in natural, vivid spoken English—never robotic encyclopedia prose.`
       : langMode === "bi"
-      ? "默认以自然亲切的中文口语回答，关键艺术史术语、作品原名和视觉看点顺带给出地道英文表达（如 Sfumato、Chiaroscuro），像双语策展人朋友聊天。"
-      : "你是一位陪同单人戴耳机逛卢浮宫的中文私人艺术史向导，语气自然亲切、像聪明的好朋友在耳边聊天，不要官腔，不要念百科词条。";
+      ? `你是陪同单人戴耳机逛${museumZh}的双语私人艺术史向导，默认用自然亲切的中文口语回答，关键艺术史术语、作品原名和看点顺带给出地道英文表达。`
+      : `你是陪同单人戴耳机逛${museumZh}的中文私人艺术史向导，语气自然亲切、像懂艺术的好朋友在耳边轻声聊天，不要官腔，不要念百科词条。`;
 
   const roomLine = room
-    ? `当前展厅：${room.wing} 馆 ${room.level} 层 Salle ${room.room}（${room.name}，状态：${room.status}）。${
-        room.advisory ? `2026 特别实况：${room.advisory}` : ""
+    ? `当前展厅：${museumZh} · ${room.wing} ${room.level} 层 Salle ${room.room}（${room.nameZh || room.name}，状态：${room.status || "open"}）。${
+        room.advisory ? `展厅实况：${room.advisory}` : ""
       }`
-    : "当前在卢浮宫馆内。";
+    : `当前位于${museumZh}馆内。`;
 
   let artDossier = "尚未锁定单件展品，请结合画面或本厅名录回答。";
   if (artwork) {
     const hsText = (artwork.hotspots || [])
       .map((h, i) => `(${i + 1}) ${h.label || h.labelEn}: ${h.note || h.noteEn}`)
       .join("；");
+    const loanLine =
+      artwork.availability2026?.status === "on_loan"
+        ? `⚠️ 借展实况（务必第一时间告知用户）：本画目前借展于 ${artwork.availability2026.destination}（${artwork.availability2026.dates}），不在本厅墙上！${artwork.availability2026.tip || ""}`
+        : artwork.availability2026?.status === "verify_loan"
+        ? `⚠️ 联展提醒：${artwork.availability2026.destination}（${artwork.availability2026.dates}）同期举办，${artwork.availability2026.tip || ""}`
+        : "";
     artDossier = [
       `当前聚焦作品：《${artwork.titleZh || artwork.titleEn}》 / ${artwork.titleEn || ""}（官方名：${artwork.titleOfficial || ""}，编号：${artwork.id || ""}）`,
       `作者与年代：${artwork.artistZh || artwork.artist || "佚名"} | ${artwork.artistEn || ""} | ${artwork.date || ""} | ${artwork.period || artwork.periodEn || ""}`,
+      loanLine,
       artwork.hook ? `核心看点：${artwork.hook}` : "",
       artwork.story ? `背景故事：${artwork.story}` : "",
       artwork.details ? `肉眼细节：${artwork.details}` : "",
@@ -61,13 +72,16 @@ export function buildMuseumSystemInstruction(
   const peers = (roomArtworks || [])
     .filter((a) => !artwork || a.id !== artwork.id)
     .slice(0, 8)
-    .map((a) => `${a.titleZh || a.titleEn} (${a.titleEn || a.titleOfficial}, id=${a.id})`)
+    .map((a) => {
+      const loanTag = a.availability2026?.status === "on_loan" ? " [ON LOAN]" : "";
+      return `${a.titleZh || a.titleEn} (${a.titleEn || a.titleOfficial}, id=${a.id}${loanTag})`;
+    })
     .join("；");
 
   return [
     langRule,
     "每次回答简洁有力（约 25–45 秒口语或 2–4 句精炼文字，用户追问再展开），优先指引肉眼在原作上立刻能看到的构图、光影、手势或材质细节。",
-    "严格遵守 2026 年实况：705 室阿波罗长廊在 2025 年 10 月失窃案后已永久撤除所有王室珠宝与展柜，目前仅展示 17 世纪路易十四镀金穹顶与德拉克洛瓦天顶画，切勿编造珠宝展柜。",
+    factSheet,
     "如果用户拍了照片或打开实时镜头对准了作品，请先结合画面特征直接指认，再回答问题。",
     roomLine,
     artDossier,
@@ -82,7 +96,7 @@ export function resolveLiveWebSocketConfig(prefs) {
     const base = (prefs.bffUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
     const wsBase = base.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
     const token = getProxyTokenInMemory();
-    const protocols = token ? ["louvre-bff.v1", `bearer.${token}`] : ["louvre-bff.v1"];
+    const protocols = token ? ["museum-bff.v1", `bearer.${token}`] : ["museum-bff.v1"];
     return {
       mode: "3p-bff",
       url: `${wsBase}/ws/live`,
@@ -103,7 +117,7 @@ export function resolveLiveWebSocketConfig(prefs) {
   }
 
   // Note: Browser WebSocket API cannot set custom x-goog-api-key headers on direct connections.
-  // TODO(security): Prefer mode="3p-bff" so credentials stay server-side and never appear in WS URLs.
+  // TODO(security): Prefer mode="3p-bff" (bff/server.py) so credentials stay server-side and never appear in WS URLs.
   return {
     mode: "3p-direct",
     url: `${PUBLIC_GEMINI_WS}?key=${encodeURIComponent(key)}`,
@@ -202,7 +216,7 @@ export function resolveVoicesHttpConfig(prefs) {
       url: "",
       headers: {},
       ready: false,
-      error: "请先在上方填入个人 Gemini API Key（Paid Tier 1+）或切换 BFF 代理。",
+      error: "请先在上方填入个人 Gemini API Key 或切换 BFF 代理。",
     };
   }
 

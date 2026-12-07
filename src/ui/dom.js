@@ -74,19 +74,28 @@ export function parseSanitizedSvg(svgText) {
     return null;
   }
 
-  // Strip dangerous nodes and inline <style> (so strict style-src 'self' stays 100% clean)
-  const forbidden = root.querySelectorAll("script, style, foreignObject, iframe, object, embed");
+  // Strip dangerous nodes, inline <style> (strict CSP-safe), SMIL animations & external <use>
+  const forbidden = root.querySelectorAll(
+    "script, style, foreignObject, iframe, object, embed, animate, animateTransform, set"
+  );
   forbidden.forEach((n) => n.remove());
+  root.querySelectorAll("use").forEach((n) => {
+    const href = (n.getAttribute("href") || n.getAttribute("xlink:href") || "").trim();
+    if (!href.startsWith("#")) n.remove();
+  });
 
   // Strip event handlers, inline style attributes & unsafe hrefs
   const all = [root, ...root.querySelectorAll("*")];
   for (const node of all) {
     for (const attr of Array.from(node.attributes)) {
       const name = attr.name.toLowerCase();
-      const val = attr.value.trim();
+      const val = attr.value.trim().toLowerCase();
       if (name.startsWith("on") || name === "style") {
         node.removeAttribute(attr.name);
-      } else if ((name === "href" || name === "xlink:href") && /^javascript:/i.test(val)) {
+      } else if (
+        (name === "href" || name === "xlink:href") &&
+        (val.startsWith("javascript:") || val.startsWith("data:") || val.startsWith("vbscript:"))
+      ) {
         node.removeAttribute(attr.name);
       }
     }

@@ -1,18 +1,19 @@
 /**
- * Louvre Pocket PWA (v3) — Unified Single-Stage Application Controller
+ * Museum Pocket PWA — Unified Multi-Museum Single-Stage Application Controller
  *
  * Orchestrates:
+ * - Drop-in Museum Content Packs (`museums/index.json` + `museums/<id>/museum.json`) with instant runtime switching
  * - Consolidated 5-item Topbar: Room Pill | Top-level Local/API switch | Lang | Route+Footprint | Settings
- * - Persistent unfolded Pixel Fold dual-pane official SVG map (>= 720px)
- * - Slide-Up Unified Conversation Overlay shared seamlessly by Text/ASR, Photo, Local Vision, and Hands-Free Live
- * - Strict per-artwork primary-key history persistence (`journal.artworkChats[artwork.id]`)
- * - Room-level next-stop wayfinding + Artwork-level "Next Highlight" tour progression
- * - On-device offline visual artwork recognition (`local-vision.js`) + Gemini 4 API fallback
+ * - Persistent synced dual-pane SVG floorplan on foldables/tablets/desktop (>= 720px)
+ * - Slide-Up Unified Conversation Overlay shared by Text/ASR, Photo, Local Vision, and Hands-Free Live
+ * - Per-museum isolated journals & per-artwork primary-key chat persistence
+ * - Room-level next-stop wayfinding + Artwork-level "Next Highlight" progression (auto-skipping on-loan works)
+ * - On-device offline visual artwork recognition (`local-vision.js`) + public Gemini 4 API fallback
  */
 
 import { OfflineAudioPlayer } from "./engine/audio-player.js";
 import { CameraLensEngine } from "./engine/camera-lens.js";
-import { LouvreCatalog } from "./engine/catalog.js";
+import { MuseumCatalog } from "./engine/catalog.js";
 import { ConnectivityEngine } from "./engine/connectivity.js";
 import { GeminiBidiEngine } from "./engine/gemini-bidi.js";
 import { askSnapQuestion } from "./engine/gemini-snap.js";
@@ -21,15 +22,16 @@ import { PositioningEngine } from "./engine/positioning.js";
 import {
   getApiKeyInMemory,
   hasApiKeyInMemory,
-  loadJournal,
+  loadMuseumJournal,
   loadPrefs,
-  saveJournal,
+  saveMuseumJournal,
   savePrefs,
 } from "./engine/storage.js";
+import { MuseumRegistry } from "./museum-registry.js";
 import { clear, el, showToast } from "./ui/dom.js";
 import { FootprintView } from "./ui/footprint-view.js";
 import { openLocatorDrawer } from "./ui/locator-drawer.js";
-import { LouvreMapWidget } from "./ui/map-view.js";
+import { MuseumMapWidget } from "./ui/map-view.js";
 import { openSettingsModal } from "./ui/settings-modal.js";
 import { TourView } from "./ui/tour-view.js";
 import { WalkStageView } from "./ui/walk-stage.js";
@@ -37,16 +39,19 @@ import { WalkStageView } from "./ui/walk-stage.js";
 const LANG_ORDER = ["zh", "en", "bi"];
 const LANG_LABEL = { zh: "中", en: "EN", bi: "双语" };
 
-class LouvreApp {
+class MuseumApp {
   constructor() {
     this.prefs = loadPrefs();
-    this.journal = loadJournal();
+    this.registry = new MuseumRegistry();
+    this.museum = null;
+    this.museumSwitchEpoch = 0;
+    this.journal = null;
     this.currentArtwork = null;
     this.lastUserQuestion = "";
     this.userTurnLogged = false;
     this.gpsSuggestionDismissedWing = "";
 
-    this.catalog = new LouvreCatalog();
+    this.catalog = new MuseumCatalog();
     this.audioPlayer = new OfflineAudioPlayer(() => this.prefs);
     this.camera = new CameraLensEngine();
     this.connectivity = new ConnectivityEngine(
@@ -55,6 +60,11 @@ class LouvreApp {
       () => getApiKeyInMemory()
     );
     this.live = new GeminiBidiEngine(() => this.prefs, this.connectivity);
+  }
+
+  #saveActiveJournal() {
+    if (!this.journal) return;
+    saveMuseumJournal(this.museum?.id || this.prefs.activeMuseumId || "louvre", this.journal);
   }
 
   getPrefs() {
@@ -87,7 +97,7 @@ class LouvreApp {
         this.positioning.stopGentleGpsWatch();
       }
       if (this.prefs.execMode !== prevExec) {
-        if (this.prefs.execMode === "local" && this.live.isConnected()) {
+        if (this.prefs.execMode === "local" && (this.walkStage?.liveActive || this.live.state !== "idle")) {
           this.walkStage?.exitLiveMode();
         }
         this.connectivity.probeNow({ manual: true });
@@ -97,9 +107,10 @@ class LouvreApp {
         }
       }
       if (this.prefs.langMode !== prevLang) {
+        this.#syncDocumentTitle();
         const room = this.positioning.getRoom();
         const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
-        this.live.setContext(room, this.currentArtwork, peers);
+        this.live.setContext(room, this.currentArtwork, peers, this.museum);
         if (this.walkStage) this.walkStage.render();
       }
     }
@@ -110,15 +121,29 @@ class LouvreApp {
     this.#registerServiceWorker();
 
     try {
-      await this.catalog.init();
+      await this.registry.init();
+      const params = new URLSearchParams(window.location.search);
+      const urlMuseum = params.get("museum");
+      const startMuseumId =
+        (urlMuseum && this.registry.hasMuseum(urlMuseum) ? urlMuseum : null) ||
+        (this.prefs.activeMuseumId && this.registry.hasMuseum(this.prefs.activeMuseumId)
+          ? this.prefs.activeMuseumId
+          : null) ||
+        this.registry.getDefaultMuseumId();
+
+      this.museum = await this.registry.loadMuseumConfig(startMuseumId);
+      await this.catalog.loadMuseum(this.museum);
+      this.journal = loadMuseumJournal(this.museum.id, this.museum.defaultRoom);
     } catch (_err) {
       showToast("数据初始化失败，请确认通过 HTTP 服务器打开页面", 5000);
       return;
     }
 
-    this.positioning = new PositioningEngine(
-      this.catalog,
-      this.prefs.lastRoomKey || this.prefs.lastRoom || "703"
+    this.positioning = new PositioningEngine(this.catalog);
+    const savedLoc = this.prefs.lastRoomByMuseum?.[this.museum.id] || {};
+    this.positioning.configureForMuseum(
+      this.museum,
+      savedLoc.roomKey || savedLoc.room || this.museum.defaultRoomKey || this.museum.defaultRoom
     );
     this.camera.setNoPhotoLock(Boolean(this.prefs.noPhotoLock));
 
@@ -130,20 +155,21 @@ class LouvreApp {
       this
     );
 
-    // Persistent synced SVG floorplan on unfolded Pixel Fold / tablets (>= 720px)
+    // Persistent synced SVG floorplan on foldables / tablets / desktop (>= 720px)
     const foldHost = document.getElementById("fold-map-host");
-    this.foldMap = new LouvreMapWidget(foldHost, this, { compact: true });
-    const foldLevelTabs = document.getElementById("fold-level-tabs");
-    if (foldLevelTabs && this.foldMap.getCompactLevelTabs()) {
-      foldLevelTabs.replaceChildren(this.foldMap.getCompactLevelTabs());
-    }
+    this.foldMap = new MuseumMapWidget(foldHost, this, { compact: true });
+    this.#mountFoldChrome();
 
     this.#bindEvents();
     this.#bindChromeUi();
     this.#updateTopbarPills();
+    this.#syncDocumentTitle();
 
     // Initial render
     const startRoom = this.positioning.getRoom();
+    const startArts = startRoom ? this.catalog.getMasterpiecesInRoom(startRoom.room) : [];
+    this.currentArtwork = startArts[0] || null;
+    this.live.setContext(startRoom, this.currentArtwork, startArts, this.museum);
     this.#updateTopbarForRoom(startRoom);
     this.walkStage.render();
     this.foldMap.syncToRoom(startRoom).then(() => {
@@ -172,6 +198,103 @@ class LouvreApp {
       const { SelfTestSimulator } = await import("./ui/sim-panel.js");
       this.simulator = new SelfTestSimulator(this);
       this.simulator.mount();
+    }
+  }
+
+  async switchMuseum(museumId) {
+    if (!museumId || !this.registry.hasMuseum(museumId)) return false;
+    if (this.museum?.id === museumId) return true;
+
+    const myEpoch = ++this.museumSwitchEpoch;
+    this.audioPlayer.stop();
+    if (this.walkStage?.liveActive || this.live.state !== "idle") {
+      this.walkStage?.exitLiveMode();
+    }
+    this.walkStage?.closeCameraInline();
+    this.lastUserQuestion = "";
+    this.userTurnLogged = false;
+
+    const nextCfg = await this.registry.loadMuseumConfig(museumId);
+    if (myEpoch !== this.museumSwitchEpoch) return false;
+    await this.catalog.loadMuseum(nextCfg);
+    if (myEpoch !== this.museumSwitchEpoch) return false;
+
+    this.museum = nextCfg;
+    this.gpsSuggestionDismissedWing = "";
+    this.journal = loadMuseumJournal(nextCfg.id, nextCfg.defaultRoom);
+    this.prefs = savePrefs({ activeMuseumId: nextCfg.id });
+
+    const savedLoc = this.prefs.lastRoomByMuseum?.[nextCfg.id] || {};
+    const nextRoom = this.positioning.configureForMuseum(
+      nextCfg,
+      savedLoc.roomKey || savedLoc.room || nextCfg.defaultRoomKey || nextCfg.defaultRoom
+    );
+    const roomArts = nextRoom ? this.catalog.getMasterpiecesInRoom(nextRoom.room) : [];
+    this.currentArtwork = roomArts[0] || null;
+    this.live.setContext(nextRoom, this.currentArtwork, roomArts, nextCfg);
+
+    // Sync URL ?museum=<id> without reloading
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("museum", nextCfg.id);
+      window.history.replaceState({}, "", url.toString());
+    } catch (_err) {
+      // Ignore history API errors in restricted frames
+    }
+
+    this.#syncDocumentTitle();
+    this.#updateTopbarForRoom(nextRoom);
+    this.#updateTopbarPills();
+
+    this.foldMap.rebuildForMuseum();
+    this.#mountFoldChrome();
+    this.walkStage.resetForMuseum();
+    await this.foldMap.syncToRoom(nextRoom, { center: window.innerWidth >= 720 });
+    showToast(`${nextCfg.badge || "🏛️"} 已切换到 ${nextCfg.nameZh}`, 2200);
+    return true;
+  }
+
+  #mountFoldChrome() {
+    const foldLevelTabs = document.getElementById("fold-level-tabs");
+    if (foldLevelTabs && this.foldMap.getCompactLevelTabs()) {
+      foldLevelTabs.replaceChildren(this.foldMap.getCompactLevelTabs());
+    }
+    const titleEl = document.getElementById("fold-side-title");
+    if (titleEl && this.museum) {
+      titleEl.textContent = `${this.museum.shortTitleZh || this.museum.nameZh}平面图`;
+    }
+    const switcherEl = document.getElementById("fold-museum-switcher");
+    if (switcherEl) {
+      clear(switcherEl);
+      const list = this.registry.listMuseums();
+      if (list.length > 1) {
+        for (const m of list) {
+          switcherEl.appendChild(
+            el(
+              "button",
+              {
+                class: `fold-museum-tab ${m.id === this.museum?.id ? "active" : ""}`,
+                type: "button",
+                "data-museum-id": m.id,
+                onClick: () => this.switchMuseum(m.id),
+              },
+              [`${m.badge || "🏛️"} ${m.nameZh}`]
+            )
+          );
+        }
+      }
+    }
+  }
+
+  #syncDocumentTitle() {
+    if (!this.museum) return;
+    document.title = `${this.museum.nameZh} · Museum Pocket`;
+    const routeBtn = document.getElementById("btn-route-drawer");
+    if (routeBtn) {
+      routeBtn.textContent =
+        this.prefs.langMode === "en"
+          ? this.museum.routePillLabelEn || "Tour"
+          : this.museum.routePillLabelZh || "路线";
     }
   }
 
@@ -270,7 +393,10 @@ class LouvreApp {
   #bindEvents() {
     this.positioning.addEventListener("roomchange", (ev) => {
       const { room, transitHint } = ev.detail;
-      this.updatePrefs({ lastRoom: room.room, lastRoomKey: room.id });
+      const mid = this.museum?.id || "louvre";
+      this.updatePrefs({
+        lastRoomByMuseum: { [mid]: { room: room.room, roomKey: room.id } },
+      });
       this.#recordVisitedRoom(room.room);
       this.#updateTopbarForRoom(room);
       this.#hideGpsBannerIfMatched(room.wing);
@@ -283,7 +409,7 @@ class LouvreApp {
           window.requestAnimationFrame(() => this.foldMap.focusCurrentRoom());
         }
       });
-      this.live.setContext(room, this.currentArtwork, roomArts);
+      this.live.setContext(room, this.currentArtwork, roomArts, this.museum);
       if (transitHint) showToast(transitHint, 3800);
     });
 
@@ -324,6 +450,14 @@ class LouvreApp {
     });
 
     this.live.addEventListener("state", (ev) => {
+      if (ev.detail.state === "idle" && this.walkStage?.liveActive) {
+        this.walkStage.liveActive = false;
+        this.walkStage.micActive = false;
+        this.walkStage.thinkingActive = false;
+        this.walkStage.renderDock();
+        this.walkStage.renderChatSheet();
+        return;
+      }
       if (this.walkStage.liveActive) {
         this.walkStage.setLiveSubtitle(ev.detail.message || this.walkStage.liveSubtitle);
       }
@@ -430,11 +564,13 @@ class LouvreApp {
     for (const stop of stops) {
       for (const id of stop.artworkIds || []) {
         const a = this.catalog.getMasterpieceById(id);
-        if (a) orderedHighlights.push({ artwork: a, stop });
+        if (a && a.availability2026?.status !== "on_loan") {
+          orderedHighlights.push({ artwork: a, stop });
+        }
       }
     }
 
-    // 1) If current artwork is on the 3h highlight track, advance to the very next highlight
+    // 1) If current artwork is on the highlight track, advance to the very next in-museum highlight
     const curIdx = orderedHighlights.findIndex((x) => x.artwork.id === currentArt.id);
     if (curIdx >= 0 && curIdx + 1 < orderedHighlights.length) {
       const nxt = orderedHighlights[curIdx + 1];
@@ -445,8 +581,10 @@ class LouvreApp {
       };
     }
 
-    // 2) Otherwise advance to the next masterpiece in the same room, or next unvisited route stop's first artwork
-    const roomArts = this.catalog.getMasterpiecesInRoom(currentArt.room);
+    // 2) Otherwise advance to the next on-view masterpiece in the same room, or next route stop's first artwork
+    const roomArts = this.catalog
+      .getMasterpiecesInRoom(currentArt.room)
+      .filter((a) => a.availability2026?.status !== "on_loan");
     const rIdx = roomArts.findIndex((a) => a.id === currentArt.id);
     if (rIdx >= 0 && rIdx + 1 < roomArts.length) {
       return { artwork: roomArts[rIdx + 1], sameRoom: true, walkingCue: "" };
@@ -493,7 +631,13 @@ class LouvreApp {
       sheet.addEventListener("click", (ev) => ev.stopPropagation());
 
       const header = el("div", { class: "modal-header" }, [
-        el("h2", { class: "modal-title", text: tab === "tour" ? "3 小时精选路线" : "我的足迹与问答笔记" }),
+        el("h2", {
+          class: "modal-title",
+          text:
+            tab === "tour"
+              ? this.museum?.routeModalTitleZh || "精选路线"
+              : `${this.museum?.nameZh || ""} · 我的足迹与问答笔记`,
+        }),
         el(
           "button",
           { class: "pill-btn pill-btn-sm", type: "button", onClick: () => this.closeModal() },
@@ -512,7 +656,7 @@ class LouvreApp {
               renderDrawer();
             },
           },
-          ["🧭 3h 精选路线"]
+          [this.museum?.routeTabLabelZh || "🧭 精选路线"]
         ),
         el(
           "button",
@@ -604,7 +748,7 @@ class LouvreApp {
     this.walkStage.selectArtwork(art.id);
     const room = this.positioning.getRoom();
     const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
-    this.live.setContext(room, art, peers);
+    this.live.setContext(room, art, peers, this.museum);
     if (autoplay) {
       const lang = this.prefs.langMode === "en" ? "en" : "zh";
       this.playArtwork(art, "hook", lang);
@@ -615,7 +759,7 @@ class LouvreApp {
     this.currentArtwork = art;
     const room = this.positioning.getRoom();
     const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
-    this.live.setContext(room, art, peers);
+    this.live.setContext(room, art, peers, this.museum);
   }
 
   playArtwork(art, tier = "full", lang = null) {
@@ -658,13 +802,13 @@ class LouvreApp {
       idx < arr.length - 2 && m.retryPhotoB64 ? { ...m, retryPhotoB64: "" } : m
     );
     this.journal.artworkChats[artId] = trimmed;
-    saveJournal(this.journal);
+    this.#saveActiveJournal();
   }
 
   clearArtworkChat(artId) {
     if (!artId || !this.journal.artworkChats) return;
     delete this.journal.artworkChats[artId];
-    saveJournal(this.journal);
+    this.#saveActiveJournal();
     showToast("已清空该作品的独立对话记录");
   }
 
@@ -674,6 +818,7 @@ class LouvreApp {
    * - API mode: Gemini 4 multimodal recognition with room catalog grounding
    */
   async identifyArtworkFromPhoto(jpegBase64, { forceApi = false } = {}) {
+    const opMuseumId = this.museum?.id || "";
     const room = this.positioning.getRoom();
     const art = this.walkStage.getActiveArtwork() || this.currentArtwork;
     const chatKey = this.walkStage.getActiveChatKey();
@@ -681,6 +826,9 @@ class LouvreApp {
 
     if (useLocal) {
       const loc = await identifyArtworkLocally(jpegBase64, this.catalog, room);
+      if ((this.museum?.id || "") !== opMuseumId) {
+        return { ok: false, error: "已切换博物馆，取消本次识图" };
+      }
       if (!loc.ok || !loc.matches.length) {
         return { ok: false, error: loc.error || "本地识图未匹配到结果，可切顶部「API」重试" };
       }
@@ -694,13 +842,20 @@ class LouvreApp {
       const summaryLines = matchesMeta.map(
         (m, i) => `${i + 1}. 《${m.title}》（Salle ${m.room} · 相似度 ${m.confidencePct}%）`
       );
-      this.appendArtworkChat(chatKey, {
+
+      let autoNavigatedArtwork = null;
+      if (loc.autoLockRecommended && top.artwork.id !== art?.id) {
+        autoNavigatedArtwork = top.artwork;
+      }
+      // Write candidates under the artwork the user will actually view so retry/match chips stay visible
+      const targetChatKey = autoNavigatedArtwork?.id || chatKey;
+      this.appendArtworkChat(targetChatKey, {
         role: "user",
         text: "📷 本地离线拍画识图",
         hasImage: true,
         source: "local",
       });
-      this.appendArtworkChat(chatKey, {
+      this.appendArtworkChat(targetChatKey, {
         role: "model",
         text: `手机本地离线识图候选：\n${summaryLines.join("\n")}\n点击下方按钮即可进入作品主界面；如果没认对，可一键切 API 重识。`,
         source: "local",
@@ -708,10 +863,8 @@ class LouvreApp {
         retryPhotoB64: jpegBase64,
       });
 
-      let autoNavigatedArtwork = null;
-      if (loc.autoLockRecommended && top.artwork.id !== art?.id) {
-        autoNavigatedArtwork = top.artwork;
-        this.openArtwork(top.artwork);
+      if (autoNavigatedArtwork) {
+        this.openArtwork(autoNavigatedArtwork);
       }
       return { ok: true, matches: matchesMeta, autoNavigatedArtwork };
     }
@@ -719,9 +872,12 @@ class LouvreApp {
     // API Vision Identification
     const question =
       this.prefs.langMode === "en"
-        ? "Identify which Louvre artwork in this gallery is shown in this photo, and point out 2 visual details I should look at right now."
+        ? `Identify which ${this.museum?.nameEn || "museum"} artwork in this gallery is shown in this photo, and point out 2 visual details I should look at right now.`
         : "请对照本厅展品目录，识别照片里是哪一件作品，并告诉我最值得用肉眼看的两处细节。";
     const res = await this.askTypedWithPhoto(question, jpegBase64, art);
+    if ((this.museum?.id || "") !== opMuseumId) {
+      return { ok: false, error: "已切换博物馆，取消本次识图" };
+    }
     if (res.ok && res.matchedArtworkId) {
       const target = this.catalog.getMasterpieceById(res.matchedArtworkId);
       return { ...res, autoNavigatedArtwork: target || null };
@@ -793,9 +949,13 @@ class LouvreApp {
         reply += (mpMatches.length ? "\n" : "") + catLines.join("\n");
       }
     } else if (art) {
-      reply = `【本地离线模式】本画《${art.titleZh || art.titleEn}》重点看点：${art.details || art.story || art.hook}\n如需自由追问，点顶部切换至「API」即可调用 Gemini 4。`;
+      const loanNote =
+        art.availability2026?.status === "on_loan"
+          ? `⚠️ 注意：本画目前借展于${art.availability2026.destination}（${art.availability2026.dates}）。${art.availability2026.tip || ""}\n`
+          : "";
+      reply = `${loanNote}【本地离线模式】本画《${art.titleZh || art.titleEn}》重点看点：${art.details || art.story || art.hook}\n如需自由追问，点顶部切换至「API」即可调用 Gemini 4。`;
     } else {
-      reply = `【本地离线模式】未在本地 26,813 藏品名录中找到「${q}」，可换关键词或点顶部切换至「API」问 Gemini 4。`;
+      reply = `【本地离线模式】未在本地 ${this.museum?.totalCatalogLabel || ""} 藏品名录中找到「${q}」，可换关键词或点顶部切换至「API」问 Gemini 4。`;
     }
 
     this.appendArtworkChat(chatKey, {
@@ -808,10 +968,11 @@ class LouvreApp {
   }
 
   async askTypedWithPhoto(question, photoB64 = "", artwork = null) {
+    const opMuseumId = this.museum?.id || "";
     const room = this.positioning.getRoom();
     const art = artwork || this.walkStage.getActiveArtwork() || this.currentArtwork;
     const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
-    const chatKey = art?.id || `room-${room?.room || "703"}`;
+    const chatKey = art?.id || `room-${room?.room || this.museum?.defaultRoom || "0"}`;
     const history = this.getArtworkChat(chatKey);
 
     const userText =
@@ -825,10 +986,15 @@ class LouvreApp {
       room,
       artwork: art,
       roomArtworks: peers,
+      museumConfig: this.museum,
       history,
       question: userText,
       jpegBase64: photoB64,
     });
+
+    if ((this.museum?.id || "") !== opMuseumId) {
+      return { ok: false, error: "已切换博物馆，忽略旧回复" };
+    }
 
     if (res.ok) {
       this.appendArtworkChat(chatKey, {
@@ -922,7 +1088,7 @@ class LouvreApp {
     const set = new Set(this.journal.visitedArtworks || []);
     set.add(id);
     this.journal.visitedArtworks = Array.from(set);
-    saveJournal(this.journal);
+    this.#saveActiveJournal();
   }
 
   toggleArtworkVisited(id) {
@@ -930,14 +1096,14 @@ class LouvreApp {
     if (set.has(id)) set.delete(id);
     else set.add(id);
     this.journal.visitedArtworks = Array.from(set);
-    saveJournal(this.journal);
+    this.#saveActiveJournal();
   }
 
   markStopCompleted(step) {
     const set = new Set(this.journal.completedStops || []);
     set.add(step);
     this.journal.completedStops = Array.from(set);
-    saveJournal(this.journal);
+    this.#saveActiveJournal();
   }
 
   toggleStopCompleted(step) {
@@ -945,7 +1111,11 @@ class LouvreApp {
     if (set.has(step)) set.delete(step);
     else set.add(step);
     this.journal.completedStops = Array.from(set);
-    saveJournal(this.journal);
+    this.#saveActiveJournal();
+  }
+
+  toggleCompletedStop(step) {
+    this.toggleStopCompleted(step);
   }
 
   #recordVisitedRoom(roomNum) {
@@ -953,7 +1123,7 @@ class LouvreApp {
     if (list[list.length - 1] !== roomNum) {
       list.push(roomNum);
       this.journal.visitedRooms = list.slice(-120);
-      saveJournal(this.journal);
+      this.#saveActiveJournal();
     }
   }
 
@@ -969,25 +1139,26 @@ class LouvreApp {
       q,
       a,
     });
-    saveJournal(this.journal);
+    this.#saveActiveJournal();
   }
 
   #updateTopbarForRoom(room) {
     if (!room) return;
     document.getElementById("topbar-room-num").textContent = room.room;
     document.getElementById("topbar-room-wing").textContent = `${room.wing} · L${room.level}`;
-    document.getElementById("topbar-room-name").textContent = room.name;
+    document.getElementById("topbar-room-name").textContent = room.nameZh || room.name;
 
     const banner = document.getElementById("advisory-banner");
     if (room.advisory) {
       banner.textContent = room.advisory;
       banner.classList.remove("hidden");
       banner.classList.toggle("is-closed", room.status === "closed");
+      banner.classList.toggle("is-new2026", room.status === "new2026");
     } else {
       banner.classList.add("hidden");
     }
   }
 }
 
-const app = new LouvreApp();
+const app = new MuseumApp();
 app.init();

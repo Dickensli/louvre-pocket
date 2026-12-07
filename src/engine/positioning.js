@@ -1,42 +1,13 @@
 /**
- * Positioning & Spatial Navigation Engine (v2 — Gentle GPS Wing Suggestions + Official Room Graph)
+ * Museum-Agnostic Positioning & Spatial Navigation Engine (Museum Pocket)
  *
- * Inside the Louvre's thick limestone vaults, GPS degrades to 20–50m and has no floor accuracy.
- * We combine:
- * 1. Gentle GPS Wing Suggestion: when GPS accuracy <= 35m inside the Louvre footprint, suggests
- *    the nearest wing (Denon / Sully / Richelieu) + quick-jump rooms WITHOUT forcibly hijacking the screen!
- * 2. Instant 3-digit Salle keypad & interactive official 4-floor SVG tap calibration.
- * 3. Architectural routing rules (Denon <-> Richelieu has NO direct bridge on L0/L1/L2).
+ * Driven 100% by the active museum pack's `museum.json` (`gps.center`, `gps.anchors`, `gps.transitRules`):
+ * 1. Gentle GPS Zone/Wing Suggestion when accuracy <= 35m inside the museum footprint (never hijacks UI).
+ * 2. Instant Salle keypad & interactive multi-floor SVG map tap calibration.
+ * 3. Declarative architectural routing rules (e.g., Louvre Denon<->Richelieu no-bridge rule,
+ *    Orsay 5F->2F->0F escalator rules).
  * 4. Optional DeviceOrientation compass heading.
  */
-
-const LOUVRE_PYRAMID = { lat: 48.860611, lon: 2.337644 };
-const LOUVRE_CARROUSEL = { lat: 48.86159, lon: 2.33522 };
-
-// Real geographic centroids of the three Louvre wings for gentle GPS suggestion
-const WING_ANCHORS = [
-  {
-    wing: "Denon",
-    label: "Denon 德农馆（南翼）",
-    lat: 48.86005,
-    lon: 2.33595,
-    quickRooms: ["703", "705", "710", "711", "702", "700", "403"],
-  },
-  {
-    wing: "Sully",
-    label: "Sully 叙利馆（东侧方庭）",
-    lat: 48.86058,
-    lon: 2.33872,
-    quickRooms: ["345", "348", "338", "635", "912"],
-  },
-  {
-    wing: "Richelieu",
-    label: "Richelieu 黎塞留馆（北翼）",
-    lat: 48.86152,
-    lon: 2.33645,
-    quickRooms: ["227", "229", "544", "837", "844", "102"],
-  },
-];
 
 function haversineMeters(a, b) {
   const R = 6371000;
@@ -51,19 +22,34 @@ function haversineMeters(a, b) {
 }
 
 export class PositioningEngine extends EventTarget {
-  constructor(catalog, initialRoom = "703") {
+  constructor(catalog) {
     super();
     this.catalog = catalog;
-    this.currentRoom =
-      catalog.getRoomByKey(initialRoom) ||
-      catalog.getRoomByNumber(initialRoom) ||
-      catalog.getRoomByNumber("703");
+    this.museumConfig = null;
+    this.currentRoom = null;
     this.headingDeg = null;
     this.compassActive = false;
     this.lastGpsSummary = "";
     this.gpsWatchId = null;
     this.lastSuggestedWing = "";
     this.boundOrientation = (ev) => this.#onOrientation(ev);
+  }
+
+  configureForMuseum(museumConfig, initialRoomOrKey = null) {
+    this.museumConfig = museumConfig;
+    this.lastSuggestedWing = "";
+    this.lastGpsSummary = "";
+    const fallbackRoom = museumConfig?.defaultRoom || "703";
+    const fallbackKey = museumConfig?.defaultRoomKey || fallbackRoom;
+    this.currentRoom =
+      (initialRoomOrKey &&
+        (this.catalog.getRoomByKey(initialRoomOrKey) ||
+          this.catalog.getRoomByNumber(initialRoomOrKey))) ||
+      this.catalog.getRoomByKey(fallbackKey) ||
+      this.catalog.getRoomByNumber(fallbackRoom) ||
+      Object.values(this.catalog.rooms)[0] ||
+      null;
+    return this.currentRoom;
   }
 
   getRoom() {
@@ -96,59 +82,80 @@ export class PositioningEngine extends EventTarget {
 
   computeTransitAdvice(fromRoom, toRoom) {
     if (!fromRoom || !toRoom || fromRoom.id === toRoom.id) return "";
-    const fw = fromRoom.wing;
-    const tw = toRoom.wing;
+    const fw = fromRoom.wing || "";
+    const tw = toRoom.wing || "";
     const fl = String(fromRoom.level);
     const tl = String(toRoom.level);
 
-    if (
-      (fw === "Denon" && tw === "Richelieu") ||
-      (fw === "Richelieu" && tw === "Denon")
-    ) {
-      return `跨馆提示：${fw} 与 ${tw} 在 0/1/2 层不直通，请先经 Sully（叙利馆）中转，或下到 -2 层拿破仑厅换扶梯。`;
+    const rules = this.museumConfig?.gps?.transitRules || [];
+    for (const rule of rules) {
+      if (rule.type === "wing_pair" && Array.isArray(rule.wings) && rule.wings.length === 2) {
+        const [a, b] = rule.wings;
+        if ((fw === a && tw === b) || (fw === b && tw === a)) {
+          return String(rule.message || "")
+            .replaceAll("{fromWing}", fw)
+            .replaceAll("{toWing}", tw)
+            .replaceAll("{toRoom}", toRoom.room);
+        }
+      } else if (rule.type === "level_pair") {
+        if (fl === String(rule.from) && tl === String(rule.to)) {
+          return String(rule.message || "")
+            .replaceAll("{fromLevel}", fl)
+            .replaceAll("{toLevel}", tl)
+            .replaceAll("{toRoom}", toRoom.room);
+        }
+      }
     }
+
     if (fl !== tl) {
-      return `换层提示：从 ${fw} ${fl}层 前往 ${tw} ${tl}层（Salle ${toRoom.room}），留意最近的楼梯或直梯。`;
+      return `换层提示：从 ${fl} 层前往 ${tl} 层（Salle ${toRoom.room}），留意最近的扶梯或直梯。`;
     }
-    if (fw !== tw) {
-      return `跨翼提示：平层从 ${fw} 馆过渡到 ${tw} 馆（Salle ${toRoom.room}）。`;
+    if (fw && tw && fw !== tw) {
+      return `跨区提示：平层从 ${fw} 过渡到 ${tw}（Salle ${toRoom.room}）。`;
     }
     return "";
   }
 
-  /**
-   * Evaluates GPS coordinates against Louvre's 3 wings and emits a gentle suggestion
-   * when inside the museum with decent accuracy (<= 35m).
-   */
   evaluateCoords(lat, lon, accuracy = 15) {
+    const gpsCfg = this.museumConfig?.gps;
+    const center = gpsCfg?.center || { lat: 48.860611, lon: 2.337644 };
+    const radius = Number(gpsCfg?.radiusMeters) || 500;
+    const anchors = Array.isArray(gpsCfg?.anchors) ? gpsCfg.anchors : [];
+    const museumName = this.museumConfig?.nameZh || "博物馆";
+
     const pt = { lat, lon };
-    const dPyr = Math.round(haversineMeters(pt, LOUVRE_PYRAMID));
-    const dCar = Math.round(haversineMeters(pt, LOUVRE_CARROUSEL));
+    const dist = Math.round(haversineMeters(pt, center));
     const acc = Math.round(accuracy || 0);
 
-    if (Math.min(dPyr, dCar) > 420) {
-      const message = `当前距卢浮宫约 ${(dPyr / 1000).toFixed(1)} km（±${acc}m），已保持在 Salle ${this.currentRoom?.room || "703"}，可点顶部地图或 3 位厅号任意切换。`;
+    if (dist > radius) {
+      const distLabel = dist >= 1000 ? `${(dist / 1000).toFixed(1)} km` : `${dist} m`;
+      const message = `当前距${museumName}约 ${distLabel}（±${acc}m），已保持在 Salle ${this.currentRoom?.room || ""}，可点顶部地图或厅号任意切换。`;
       this.lastGpsSummary = message;
-      return { ok: true, inside: false, dPyr, dCar, acc, message };
+      return { ok: true, inside: false, dist, acc, message };
     }
 
-    const sortedWings = WING_ANCHORS.map((w) => ({
-      ...w,
-      dist: Math.round(haversineMeters(pt, w)),
-    })).sort((a, b) => a.dist - b.dist);
-    const best = sortedWings[0];
+    const sortedAnchors = anchors
+      .map((w) => ({ ...w, dist: Math.round(haversineMeters(pt, w)) }))
+      .sort((a, b) => a.dist - b.dist);
+    const best = sortedAnchors[0];
+
+    if (!best) {
+      const message = `已在${museumName}附近（±${acc}m），可点顶部平面图或厅号精准定位。`;
+      this.lastGpsSummary = message;
+      return { ok: true, inside: true, dist, acc, message };
+    }
 
     const message =
       acc <= 35
         ? `📍 GPS 检测到你可能在 ${best.label} 附近（±${acc}m），可点下方展厅快速切换（不会强行跳页）。`
-        : `已在卢浮宫内（室内信号精度 ±${acc}m 偏弱），建议直接点顶部地图或输入门框 3 位厅号精准定位。`;
+        : `已在${museumName}内（室内信号精度 ±${acc}m 偏弱），建议直接点顶部平面图或输入展厅号精准定位。`;
     this.lastGpsSummary = message;
 
     if (acc <= 35 && best.wing !== this.currentRoom?.wing) {
       this.lastSuggestedWing = best.wing;
       this.dispatchEvent(
         new CustomEvent("gps_suggestion", {
-          detail: { wing: best.wing, label: best.label, quickRooms: best.quickRooms, acc },
+          detail: { wing: best.wing, label: best.label, quickRooms: best.quickRooms || [], acc },
         })
       );
     }
@@ -158,9 +165,8 @@ export class PositioningEngine extends EventTarget {
       inside: true,
       wing: best.wing,
       label: best.label,
-      quickRooms: best.quickRooms,
-      dPyr,
-      dCar,
+      quickRooms: best.quickRooms || [],
+      dist,
       acc,
       message,
     };
@@ -168,14 +174,17 @@ export class PositioningEngine extends EventTarget {
 
   async checkOutdoorGps() {
     if (!("geolocation" in navigator)) {
-      this.lastGpsSummary = "当前浏览器不支持 GPS 定位，请点顶部定位栏用地图或 3 位展厅号定位。";
+      this.lastGpsSummary = "当前浏览器不支持 GPS 定位，请点顶部定位栏用地图或展厅号定位。";
       return { ok: false, message: this.lastGpsSummary };
     }
     return new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
-        (pos) => resolve(this.evaluateCoords(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy)),
+        (pos) =>
+          resolve(
+            this.evaluateCoords(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy)
+          ),
         () => {
-          this.lastGpsSummary = "未获取到 GPS 权限或馆内石墙遮挡，推荐点顶部定位栏直接点地图或输 3 位厅号。";
+          this.lastGpsSummary = "未获取到 GPS 权限或馆内石墙遮挡，推荐点顶部定位栏直接点地图或输厅号。";
           resolve({ ok: false, message: this.lastGpsSummary });
         },
         { enableHighAccuracy: true, timeout: 6500, maximumAge: 15000 }
@@ -231,7 +240,9 @@ export class PositioningEngine extends EventTarget {
     }
     if (deg !== null && !Number.isNaN(deg)) {
       this.headingDeg = Math.round(deg);
-      this.dispatchEvent(new CustomEvent("compass", { detail: { headingDeg: this.headingDeg } }));
+      this.dispatchEvent(
+        new CustomEvent("compass", { detail: { headingDeg: this.headingDeg } })
+      );
     }
   }
 

@@ -1,8 +1,8 @@
-// Louvre Pocket Guide Service Worker (v3) — Auto-Updating Offline-First Cache + Audio/TTS Preservation
-const CACHE_VERSION = "louvre-pocket-v2026-12-16-v3-r4";
-const THUMB_CACHE = "louvre-thumbs-v1";
-const AUDIO_CACHE = "louvre-audio-v2";
-const TTS_CACHE = "louvre-tts-v1";
+// Museum Pocket Service Worker — Multi-Museum Offline-First Cache + Audio/TTS Preservation
+const CACHE_VERSION = "museum-pocket-v1-r2";
+const THUMB_CACHE = "museum-thumbs-v1";
+const AUDIO_CACHE = "museum-audio-v1";
+const TTS_CACHE = "museum-tts-v1";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -14,19 +14,32 @@ const PRECACHE_ASSETS = [
   "./assets/icons/icon-192.png",
   "./assets/icons/icon-512.png",
   "./assets/icons/icon-maskable-512.png",
-  "./assets/maps/niveau-1.svg",
-  "./assets/maps/niveau0.svg",
-  "./assets/maps/niveau1.svg",
-  "./assets/maps/niveau2.svg",
-  "./data/manifest.json",
-  "./data/rooms.json",
-  "./data/masterpieces.json",
-  "./data/tour_route.json",
-  "./data/catalog_index.json",
-  "./data/visual_fingerprints.json",
+  "./museums/index.json",
+  "./museums/louvre/museum.json",
+  "./museums/louvre/maps/niveau-1.svg",
+  "./museums/louvre/maps/niveau0.svg",
+  "./museums/louvre/maps/niveau1.svg",
+  "./museums/louvre/maps/niveau2.svg",
+  "./museums/louvre/data/manifest.json",
+  "./museums/louvre/data/rooms.json",
+  "./museums/louvre/data/masterpieces.json",
+  "./museums/louvre/data/tour_route.json",
+  "./museums/louvre/data/catalog_index.json",
+  "./museums/louvre/data/visual_fingerprints.json",
+  "./museums/orsay/museum.json",
+  "./museums/orsay/maps/niveau0.svg",
+  "./museums/orsay/maps/niveau2.svg",
+  "./museums/orsay/maps/niveau5.svg",
+  "./museums/orsay/data/manifest.json",
+  "./museums/orsay/data/rooms.json",
+  "./museums/orsay/data/masterpieces.json",
+  "./museums/orsay/data/tour_route.json",
+  "./museums/orsay/data/catalog_index.json",
+  "./museums/orsay/data/visual_fingerprints.json",
   "./src/styles/tokens.css",
   "./src/styles/app.css",
   "./src/app.js",
+  "./src/museum-registry.js",
   "./src/engine/storage.js",
   "./src/engine/connectivity.js",
   "./src/engine/transport.js",
@@ -46,6 +59,7 @@ const PRECACHE_ASSETS = [
   "./src/ui/tour-view.js",
   "./src/ui/footprint-view.js",
   "./src/ui/settings-modal.js",
+  "./src/ui/sim-panel.js",
 ];
 
 self.addEventListener("install", (event) => {
@@ -117,8 +131,9 @@ self.addEventListener("message", (event) => {
         const cache = await caches.open(AUDIO_CACHE);
         let done = 0;
         const urls = event.data.urls.slice(0, 200);
+        const audioPathRx = /^\.\/(museums\/[a-z0-9_-]+\/audio|assets\/audio)\//;
         for (const u of urls) {
-          if (typeof u !== "string" || !u.startsWith("./assets/audio/")) continue;
+          if (typeof u !== "string" || !audioPathRx.test(u)) continue;
           try {
             const hit = await cache.match(u);
             if (hit) {
@@ -232,8 +247,12 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Local pre-generated offline MP3 guides -> dedicated AUDIO_CACHE
-  if (url.origin === self.location.origin && url.pathname.includes("/assets/audio/")) {
+  // Local pre-generated offline MP3 guides across all museum packs -> dedicated AUDIO_CACHE
+  if (
+    url.origin === self.location.origin &&
+    url.pathname.includes("/audio/") &&
+    url.pathname.endsWith(".mp3")
+  ) {
     event.respondWith(
       caches.open(AUDIO_CACHE).then(async (cache) => {
         const hit = await cache.match(req);
@@ -296,7 +315,7 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
-    // Large static Louvre data / SVG floorplans / icons -> Cache-first for zero-latency offline use
+    // Large static museum pack data / SVG floorplans / icons -> Cache-first for zero-latency offline use
     event.respondWith(
       caches.open(CACHE_VERSION).then(async (cache) => {
         const hit = await cache.match(req, { ignoreSearch: true });

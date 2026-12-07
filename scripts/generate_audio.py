@@ -30,8 +30,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_PATH = ROOT / "data" / "masterpieces.json"
-AUDIO_DIR = ROOT / "assets" / "audio"
+MUSEUMS_DIR = ROOT / "museums"
 GEMINI_INTERACTIONS_ENDPOINT = (
     "https://generativelanguage.googleapis.com/v1beta/interactions"
 )
@@ -157,8 +156,11 @@ def synth_gemini_tts_sync(text: str, mp3_path: Path, model: str, voice: str, api
 
 
 async def run_batch(args):
-    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-    items = json.loads(DATA_PATH.read_text(encoding="utf-8"))
+    museum_id = args.museum
+    data_path = MUSEUMS_DIR / museum_id / "data" / "masterpieces.json"
+    audio_dir = MUSEUMS_DIR / museum_id / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    items = json.loads(data_path.read_text(encoding="utf-8"))
     subset = items[: args.limit]
     sem = asyncio.Semaphore(args.concurrency)
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -180,7 +182,7 @@ async def run_batch(args):
     async def process_one(art):
         nonlocal done
         ark = art["ark"]
-        out = AUDIO_DIR / f"{ark}{suffix}.mp3"
+        out = audio_dir / f"{ark}{suffix}.mp3"
         if args.lang == "en":
             script = f"{art.get('titleEn', '')}. {art.get('hookEn', '')} {art.get('storyEn', '')} {art.get('detailsEn', '')}".strip()
         else:
@@ -211,22 +213,23 @@ async def run_batch(args):
                     return
             else:
                 done += 1
-            art[url_field] = f"./assets/audio/{out.name}"
+            art[url_field] = f"./museums/{museum_id}/audio/{out.name}"
 
     await asyncio.gather(*(process_one(a) for a in subset))
 
-    DATA_PATH.write_text(
+    data_path.write_text(
         json.dumps(items, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8",
     )
-    total_kb = sum(p.stat().st_size for p in AUDIO_DIR.glob("*.mp3")) // 1024
-    print(f"Finished: {done}/{len(subset)} ready, {len(failed)} failed, total audio={total_kb} KB")
+    total_kb = sum(p.stat().st_size for p in audio_dir.glob("*.mp3")) // 1024
+    print(f"[{museum_id}] Finished: {done}/{len(subset)} ready, {len(failed)} failed, total audio={total_kb} KB")
     if failed:
         raise SystemExit(1)
 
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--museum", default="louvre", help="Museum pack ID under museums/ (e.g. louvre, orsay)")
     ap.add_argument("--provider", choices=["edge-tts", "gemini-tts"], default="edge-tts")
     ap.add_argument("--model", default="gemini-3.8-flash-tts")
     ap.add_argument("--lang", choices=["zh", "en"], default="zh")
