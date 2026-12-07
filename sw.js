@@ -1,5 +1,5 @@
 // Museum Pocket Service Worker — Multi-Museum Offline-First Cache + Audio/TTS Preservation
-const CACHE_VERSION = "museum-pocket-v1-r3";
+const CACHE_VERSION = "museum-pocket-v2-r1";
 const THUMB_CACHE = "museum-thumbs-v1";
 const AUDIO_CACHE = "museum-audio-v1";
 const TTS_CACHE = "museum-tts-v1";
@@ -153,10 +153,13 @@ const PRECACHE_ASSETS = [
   "./src/styles/tokens.css",
   "./src/styles/app.css",
   "./src/app.js",
+  "./src/version.js",
   "./src/museum-registry.js",
   "./src/engine/storage.js",
   "./src/engine/connectivity.js",
   "./src/engine/transport.js",
+  "./src/engine/conversation.js",
+  "./src/engine/echo-gate.js",
   "./src/engine/gemini-bidi.js",
   "./src/engine/gemini-snap.js",
   "./src/engine/gemini-tts.js",

@@ -28,6 +28,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -144,6 +145,12 @@ def test_sw_precache():
     assert 'match[1] === "" && match[2] === ""' in sw_txt, "sw.js missing invalid bytes=- Range guard"
     assert "event.waitUntil(" in sw_txt, "sw.js missing event.waitUntil for background caching"
     assert "ALLOWED_THUMB_HOSTS" in sw_txt, "sw.js missing Wikimedia thumbnail host allowlist"
+    ver_js = (ROOT / "src" / "version.js").read_text(encoding="utf-8")
+    mv_app = re.search(r'export const APP_VERSION\s*=\s*"([^"]+)"', ver_js)
+    mv_sw = re.search(r'const CACHE_VERSION\s*=\s*"([^"]+)"', sw_txt)
+    assert mv_app and mv_sw and mv_app.group(1) == mv_sw.group(1), (
+        f"Version mismatch: APP_VERSION={mv_app and mv_app.group(1)!r} vs CACHE_VERSION={mv_sw and mv_sw.group(1)!r}"
+    )
     print(f"  [PASS] sw.js PRECACHE_ASSETS: {len(assets)}/{len(assets)} exist on disk + Range/206, Content-Type & waitUntil guards")
 
 
@@ -518,12 +525,41 @@ def test_frontend_regression_guards():
     print("  [PASS] frontend regression guards: URL sanitizer, legacy offlineLock sync, mic/ASR/Live/TTS races, locator swap, in-room filter & SVG cache")
 
 
+def test_js_logic():
+    """Runs scripts/logic_tests.html (pure-logic unit tests) in headless Chrome/Chromium over file://."""
+    if os.environ.get("MUSEUM_POCKET_SKIP_JS") == "1":
+        print("  [SKIP] JS logic tests (MUSEUM_POCKET_SKIP_JS=1)")
+        return
+    browser = os.environ.get("CHROME_BIN") or next(
+        (p for p in (shutil.which(n) for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")) if p),
+        None,
+    )
+    if not browser:
+        print("  [SKIP] JS logic tests: no Chrome/Chromium binary found (set CHROME_BIN)")
+        return
+    profile = tempfile.mkdtemp(prefix="museum-pocket-logic-")
+    try:
+        out = subprocess.run(
+            [browser, "--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
+             f"--user-data-dir={profile}", "--allow-file-access-from-files", "--virtual-time-budget=5000",
+             "--dump-dom", (ROOT / "scripts" / "logic_tests.html").as_uri()],
+            capture_output=True, text=True, timeout=90,
+        ).stdout
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+    m = re.search(r"LOGIC_TESTS: pass=(\d+) fail=(\d+)", out)
+    assert m, f"JS logic test page produced no result: {out[-300:]!r}"
+    assert int(m.group(2)) == 0, f"JS logic tests failed: {re.findall(r'FAIL [^<]+', out)[:5]}"
+    print(f"  [PASS] JS logic tests: {m.group(1)} passed")
+
+
 def main():
     print("Running Museum Pocket automated verification suite...")
     test_museum_packs()
     test_sw_precache()
     test_security_and_hygiene()
     test_frontend_regression_guards()
+    test_js_logic()
     asyncio.run(test_bff_security())
     asyncio.run(test_mock_bff_contract())
     print("ALL TESTS PASSED!")
