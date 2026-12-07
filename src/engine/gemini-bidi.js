@@ -3,19 +3,22 @@
  *
  * Implements verified Gemini 4 Live protocol capabilities & invariants:
  * - Model: models/gemini-4-live (unified fast MINIMAL & background reasoning LOW/MEDIUM/HIGH)
- * - ThinkingConfig: thinkingLevel ("LOW" default, configurable MINIMAL / LOW / MEDIUM / HIGH)
+ * - ThinkingConfig: thinkingLevel ("MINIMAL" default, configurable MINIMAL / LOW / MEDIUM / HIGH)
  * - interactionStatus tracking ("IN_PROGRESS" vs "IDLE") for background reasoning turns
  * - Mid-session dynamic System Instruction hot-swap via BidiGenerateContentContextUpdate
  *   (contextUpdate.systemInstruction) whenever the user switches room, artwork, or language!
  * - contextWindowCompression.slidingWindow + sessionResumption + seamless goAway rotation
- * - 16kHz AudioWorklet mic capture + 24kHz PCM streaming output + instant barge-in flush
+ * - Shared MicManager 16 kHz PCM capture + EchoGate speaker-mode protection + 24 kHz PCM playback
  * - Adaptive 1fps JPEG video streaming for continuous inline camera lens
  */
 
+import { EchoGate, rmsInt16 } from "./echo-gate.js";
 import {
   buildMuseumSystemInstruction,
   resolveLiveWebSocketConfig,
 } from "./transport.js";
+
+const LIVE_PHOTO_VIA_CLIENT_CONTENT = false;
 
 function bytesToBase64(uint8) {
   let bin = "";
@@ -36,10 +39,11 @@ function base64ToInt16(b64) {
 }
 
 export class GeminiBidiEngine extends EventTarget {
-  constructor(getPrefs, connectivity) {
+  constructor(getPrefs, connectivity, mic = null) {
     super();
     this.getPrefs = getPrefs;
     this.connectivity = connectivity;
+    this.mic = mic;
 
     this.ws = null;
     this.state = "idle"; // idle | connecting | connected | reconnecting
@@ -50,6 +54,7 @@ export class GeminiBidiEngine extends EventTarget {
     // Session resumption & Gemini 4 Live background-reasoning tracking
     this.resumptionHandle = null;
     this.isResumable = true;
+    this.setupSentResumed = false;
     this.modelGenerating = false;
     this.setupCompleted = false;
     this.preSetupNoticeShown = false;
@@ -62,18 +67,16 @@ export class GeminiBidiEngine extends EventTarget {
     this.currentArtwork = null;
     this.currentRoomArtworks = [];
     this.lastSiSignature = "";
-    this.lastTranscript = "";
-    this.lastInputTranscript = "";
 
-    // Audio I/O
-    this.captureCtx = null;
-    this.micStream = null;
-    this.micSource = null;
-    this.micSink = null;
-    this.workletNode = null;
+    // Audio I/O & Echo Gate
+    this.echoGate = new EchoGate();
+    this.modelAudioEndsAt = 0;
+    this.dropModelAudioUntil = 0;
+    this.suppressFramesUntil = 0;
+    this.playbackTap = null;
+    this.micUnsub = null;
     this.micOpen = false;
     this.micMuted = true;
-    this.micStartPromise = null;
     this.micGen = 0;
     this.connectWaiters = [];
 
@@ -84,6 +87,14 @@ export class GeminiBidiEngine extends EventTarget {
 
   isConnected() {
     return this.ws && this.ws.readyState === WebSocket.OPEN && this.state === "connected";
+  }
+
+  isModelAudioPlaying() {
+    return performance.now() < this.modelAudioEndsAt + 250;
+  }
+
+  setPlaybackTap(fn) {
+    this.playbackTap = typeof fn === "function" ? fn : null;
   }
 
   /**
@@ -152,8 +163,8 @@ export class GeminiBidiEngine extends EventTarget {
     this.setupCompleted = false;
     this.preSetupNoticeShown = false;
     this.interactionStatus = "IDLE";
-    this.lastTranscript = "";
-    this.lastInputTranscript = "";
+    this.dropModelAudioUntil = 0;
+    this.suppressFramesUntil = 0;
     this.#clearReconnectTimer();
     if (!silent) {
       this.#setState("connecting", "正在连接 Gemini 4 Live...");
@@ -274,6 +285,8 @@ export class GeminiBidiEngine extends EventTarget {
     this.setupCompleted = false;
     this.preSetupNoticeShown = false;
     this.interactionStatus = "IDLE";
+    this.dropModelAudioUntil = 0;
+    this.suppressFramesUntil = 0;
     this.#clearReconnectTimer();
     this.#resolveConnectWaiters(false);
     this.stopMic();
@@ -292,8 +305,7 @@ export class GeminiBidiEngine extends EventTarget {
     }
     this.resumptionHandle = null;
     this.isResumable = true;
-    this.lastTranscript = "";
-    this.lastInputTranscript = "";
+    this.setupSentResumed = false;
     this.#setState("idle", "已断开实时语音");
     this.connectivity.notifyLiveSocketState("disconnected");
   }
@@ -303,8 +315,9 @@ export class GeminiBidiEngine extends EventTarget {
     if (!canResume) {
       this.resumptionHandle = null;
     }
+    this.setupSentResumed = canResume;
     const model = prefs.modelName || "models/gemini-4-live";
-    const thinkingLevel = prefs.thinkingLevel || "LOW";
+    const thinkingLevel = prefs.thinkingLevel || "MINIMAL";
     const isGemini4 = model.includes("gemini-4-live");
 
     const customVoice = String(prefs.customVoiceId || "").trim();
@@ -369,49 +382,82 @@ export class GeminiBidiEngine extends EventTarget {
     });
   }
 
-  sendTextQuestion(question, jpegBase64 = "") {
-    if (!this.isConnected() || (!question.trim() && !jpegBase64)) return false;
-    this.lastInputTranscript = "";
+  sendText(text) {
+    const q = String(text || "").trim();
+    if (!this.isConnected() || !q) return false;
     this.flushPlayback();
-    if (jpegBase64) {
-      this.sendVideoFrame(jpegBase64);
-    }
-    const text = question.trim() || "请看看我刚拍的画面并给我讲解。";
-    // Gemini 4 Live recommended real-time text input via realtimeInput.text
     this.#sendJson({
       realtimeInput: {
-        text,
+        text: q,
       },
     });
-    this.#emit("user_text", { text, hasImage: Boolean(jpegBase64) });
     return true;
   }
 
-  /**
-   * Seeds recent per-artwork text/ASR turns into an active Gemini 4 Live session
-   * via clientContent (turnComplete=false) so voice conversation seamlessly continues
-   * the user's existing typed chat history!
-   */
-  seedConversationHistory(history = []) {
-    if (!this.isConnected() || !Array.isArray(history) || !history.length) return;
-    const turns = history
-      .slice(-6)
-      .filter((m) => m && (m.role === "user" || m.role === "model") && m.text)
-      .map((m) => ({
-        role: m.role,
-        parts: [{ text: String(m.text).slice(0, 600) }],
+  async sendPhoto(jpegB64, text = "") {
+    if (!this.isConnected() || (!jpegB64 && !String(text || "").trim())) return false;
+    this.flushPlayback();
+    const prefs = this.getPrefs();
+    const promptText =
+      String(text || "").trim() ||
+      (prefs.langMode === "en"
+        ? "Please look at this photo I just sent and tell me what it is and the most interesting details to notice."
+        : "请看我刚发的这张照片，告诉我画面里是什么、最值得看的细节。");
+
+    if (LIVE_PHOTO_VIA_CLIENT_CONTENT && jpegB64) {
+      this.#sendJson({
+        clientContent: {
+          turns: [
+            {
+              role: "user",
+              parts: [
+                { inlineData: { mimeType: "image/jpeg", data: jpegB64 } },
+                { text: promptText },
+              ],
+            },
+          ],
+          turnComplete: true,
+        },
+      });
+      return true;
+    }
+
+    if (jpegB64) {
+      this.suppressFramesUntil = performance.now() + 4000;
+      this.sendVideoFrame(jpegB64, { force: true });
+      await new Promise((r) => window.setTimeout(r, 350));
+      if (!this.isConnected()) return false;
+    }
+
+    this.#sendJson({
+      realtimeInput: {
+        text: promptText,
+      },
+    });
+    return true;
+  }
+
+  seedHistory(turns = []) {
+    if (!this.isConnected() || !Array.isArray(turns) || !turns.length) return false;
+    const formatted = turns
+      .filter((t) => t && (t.role === "user" || t.role === "model") && String(t.text || "").trim())
+      .map((t) => ({
+        role: t.role,
+        parts: [{ text: String(t.text).slice(0, 600) }],
       }));
-    if (!turns.length) return;
+    if (!formatted.length) return false;
     this.#sendJson({
       clientContent: {
-        turns,
+        turns: formatted,
         turnComplete: false,
       },
     });
+    return true;
   }
 
-  sendVideoFrame(jpegBase64) {
+  sendVideoFrame(jpegBase64, { force = false } = {}) {
     if (!this.isConnected() || !jpegBase64) return false;
+    if (!force && performance.now() < this.suppressFramesUntil) return false;
     this.#sendJson({
       realtimeInput: {
         video: {
@@ -424,109 +470,43 @@ export class GeminiBidiEngine extends EventTarget {
   }
 
   async startMic({ muted = false } = {}) {
+    if (!this.mic) {
+      this.#emit("error", { message: "当前环境不支持麦克风采集，请改用打字拍照提问。" });
+      return false;
+    }
     if (this.micOpen) {
       this.setMicMuted(muted);
       return true;
     }
-    if (this.micStartPromise) {
-      const ok = await this.micStartPromise;
-      if (ok && this.micOpen) this.setMicMuted(muted);
-      return ok && this.micOpen;
-    }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this.#emit("error", { message: "当前环境不支持麦克风采集，请改用打字拍照提问。" });
+    const myGen = ++this.micGen;
+    const ok = await this.mic.acquire();
+    if (!ok || myGen !== this.micGen || this.manualDisconnect || !this.isConnected()) {
+      if (ok && (myGen !== this.micGen || this.manualDisconnect || !this.isConnected())) {
+        this.mic.release({ keepWarm: true });
+      }
+      if (!ok && myGen === this.micGen && !this.manualDisconnect) {
+        this.#emit("error", { message: "麦克风权限被拒绝或无法启动，请检查浏览器权限。" });
+      }
       return false;
     }
-    const myGen = ++this.micGen;
-    let startPromise = null;
-    startPromise = (async () => {
-      let localStream = null;
-      let localCtx = null;
-      try {
-        localStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1,
-          },
-          video: false,
-        });
-        if (myGen !== this.micGen || this.manualDisconnect) {
-          localStream.getTracks().forEach((t) => t.stop());
-          return false;
-        }
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        localCtx = new AudioCtx();
-        if (localCtx.state === "suspended") {
-          await localCtx.resume();
-        }
-        await localCtx.audioWorklet.addModule("./src/engine/audio-worklet.js");
-        if (myGen !== this.micGen || this.manualDisconnect) {
-          localStream.getTracks().forEach((t) => t.stop());
-          localCtx.close().catch(() => {});
-          return false;
-        }
-        const src = localCtx.createMediaStreamSource(localStream);
-        const worklet = new AudioWorkletNode(localCtx, "pcm16-capture-processor");
-        const sink = localCtx.createGain();
-        sink.gain.value = 0;
-        worklet.port.onmessage = (ev) => {
-          if (this.micMuted || !this.isConnected()) return;
-          const bytes = new Uint8Array(ev.data);
-          this.#sendJson({
-            realtimeInput: {
-              audio: {
-                mimeType: "audio/pcm;rate=16000",
-                data: bytesToBase64(bytes),
-              },
-            },
-          });
-        };
-        src.connect(worklet);
-        worklet.connect(sink);
-        sink.connect(localCtx.destination);
-        this.micStream = localStream;
-        this.captureCtx = localCtx;
-        this.micSource = src;
-        this.micSink = sink;
-        this.workletNode = worklet;
-        this.micOpen = true;
-        this.micMuted = Boolean(muted);
-        this.lastInputTranscript = "";
-        this.#emit("mic", { active: !this.micMuted });
-        return true;
-      } catch (_err) {
-        if (localStream) localStream.getTracks().forEach((t) => t.stop());
-        if (localCtx) localCtx.close().catch(() => {});
-        if (myGen === this.micGen && !this.manualDisconnect) {
-          this.#emit("error", { message: "麦克风权限被拒绝或无法启动，请检查浏览器权限。" });
-        }
-        return false;
-      } finally {
-        if (this.micStartPromise === startPromise) {
-          this.micStartPromise = null;
-        }
-      }
-    })();
-    this.micStartPromise = startPromise;
-    return startPromise;
+    this.echoGate.reset();
+    this.micUnsub = this.mic.subscribe((int16) => this.handleMicChunk(int16));
+    this.micOpen = true;
+    this.micMuted = Boolean(muted);
+    this.#emit("mic", { active: !this.micMuted });
+    return true;
   }
 
   setMicMuted(muted) {
     const wasUnmuted = this.micOpen && !this.micMuted;
     this.micMuted = Boolean(muted);
     if (!this.micMuted) {
-      if (this.captureCtx && this.captureCtx.state === "suspended") {
-        this.captureCtx.resume().catch(() => {});
+      if (this.mic?.ctx && this.mic.ctx.state === "suspended") {
+        this.mic.ctx.resume().catch(() => {});
       }
-      if (this.workletNode) {
-        this.workletNode.port.postMessage({ type: "reset" });
-      }
-      this.lastInputTranscript = "";
       this.flushPlayback();
     } else if (wasUnmuted && this.isConnected()) {
-      // Hybrid VAD hint: notify server immediately when user releases PTT
+      // Hybrid VAD hint: notify server immediately when user mutes
       this.#sendJson({ realtimeInput: { audioStreamEnd: true } });
     }
     this.#emit("mic", { active: this.micOpen && !this.micMuted });
@@ -534,50 +514,66 @@ export class GeminiBidiEngine extends EventTarget {
 
   stopMic() {
     this.micGen += 1;
-    this.micStartPromise = null;
     this.micMuted = true;
     this.micOpen = false;
-    if (this.micSource) {
+    if (this.micUnsub) {
       try {
-        this.micSource.disconnect();
+        this.micUnsub();
       } catch (_e) {
         // Ignore
       }
-      this.micSource = null;
+      this.micUnsub = null;
     }
-    if (this.workletNode) {
-      try {
-        this.workletNode.disconnect();
-      } catch (_e) {
-        // Ignore
-      }
-      this.workletNode = null;
-    }
-    if (this.micSink) {
-      try {
-        this.micSink.disconnect();
-      } catch (_e) {
-        // Ignore
-      }
-      this.micSink = null;
-    }
-    if (this.captureCtx) {
-      this.captureCtx.close().catch(() => {});
-      this.captureCtx = null;
-    }
-    if (this.micStream) {
-      this.micStream.getTracks().forEach((t) => t.stop());
-      this.micStream = null;
+    if (this.mic) {
+      this.mic.release({ keepWarm: true });
     }
     this.#emit("mic", { active: false });
+  }
+
+  handleMicChunk(int16) {
+    if (this.micMuted) return;
+    this.#processMicChunk(int16);
+  }
+
+  injectMicPcm16(int16) {
+    this.#processMicChunk(int16);
+  }
+
+  #processMicChunk(int16) {
+    if (!this.isConnected() || !int16 || !int16.length) return;
+    const sendChunk = (pcm) => {
+      const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+      this.#sendJson({
+        realtimeInput: {
+          audio: {
+            mimeType: "audio/pcm;rate=16000",
+            data: bytesToBase64(bytes),
+          },
+        },
+      });
+    };
+
+    if (this.getPrefs().echoGate !== false) {
+      const res = this.echoGate.process(int16, this.isModelAudioPlaying());
+      if (res.barge) {
+        this.flushPlayback();
+        this.dropModelAudioUntil = performance.now() + 1500;
+      }
+      for (const chunk of res.chunks) {
+        sendChunk(chunk);
+      }
+    } else {
+      sendChunk(int16);
+    }
   }
 
   #handleServerMessage(msg) {
     if (msg.setupComplete !== undefined) {
       this.setupCompleted = true;
-      const level = this.getPrefs().thinkingLevel || "LOW";
+      const level = this.getPrefs().thinkingLevel || "MINIMAL";
       this.#setState("connected", `Gemini 4 Live 已连线 (Thinking: ${level})`);
       this.connectivity.notifyLiveSocketState("connected", "Gemini 4 Live 已连线");
+      this.#emit("session_started", { resumed: Boolean(this.setupSentResumed) });
       this.#resolveConnectWaiters(true);
       return;
     }
@@ -629,11 +625,45 @@ export class GeminiBidiEngine extends EventTarget {
       this.#emit("thinking_status", { status: sc.interactionStatus });
     }
 
+    if (sc.inputTranscription && sc.inputTranscription.text) {
+      this.#emit("input_transcript", {
+        delta: sc.inputTranscription.text,
+      });
+    }
+
+    if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {
+      for (const part of sc.modelTurn.parts) {
+        if (part.text && !part.thought) {
+          this.modelGenerating = true;
+          this.#emit("output_transcript", {
+            delta: part.text,
+          });
+        }
+        if (
+          part.inlineData &&
+          part.inlineData.data &&
+          String(part.inlineData.mimeType || "").startsWith("audio/pcm") &&
+          !sc.interrupted &&
+          performance.now() >= this.dropModelAudioUntil
+        ) {
+          this.modelGenerating = true;
+          this.#emit("model_audio", {});
+          this.#enqueuePcm24k(part.inlineData.data);
+        }
+      }
+    }
+
+    if (sc.outputTranscription && sc.outputTranscription.text) {
+      this.modelGenerating = true;
+      this.#emit("output_transcript", {
+        delta: sc.outputTranscription.text,
+      });
+    }
+
     if (sc.interrupted) {
       this.modelGenerating = false;
       this.interactionStatus = "IDLE";
-      this.lastTranscript = "";
-      this.lastInputTranscript = "";
+      this.dropModelAudioUntil = 0;
       this.flushPlayback();
       this.#emit("interrupted", {});
       if (this.pendingGoAway) {
@@ -642,67 +672,27 @@ export class GeminiBidiEngine extends EventTarget {
       return;
     }
 
-    if (sc.inputTranscription && sc.inputTranscription.text) {
-      this.lastInputTranscript += sc.inputTranscription.text;
-      this.#emit("user_transcript", {
-        delta: sc.inputTranscription.text,
-        text: this.lastInputTranscript,
-      });
-    }
-
-    if (sc.outputTranscription && sc.outputTranscription.text) {
-      this.modelGenerating = true;
-      this.lastTranscript += sc.outputTranscription.text;
-      this.#emit("model_transcript", {
-        delta: sc.outputTranscription.text,
-        full: this.lastTranscript,
-      });
-    }
-
-    if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {
-      this.modelGenerating = true;
-      for (const part of sc.modelTurn.parts) {
-        if (part.text && !part.thought) {
-          this.lastTranscript += part.text;
-          this.#emit("model_transcript", {
-            delta: part.text,
-            full: this.lastTranscript,
-          });
-        }
-        if (
-          part.inlineData &&
-          part.inlineData.data &&
-          String(part.inlineData.mimeType || "").startsWith("audio/pcm")
-        ) {
-          this.#emit("model_audio", {});
-          this.#enqueuePcm24k(part.inlineData.data);
-        }
+    if (sc.turnComplete) {
+      const thinking = this.interactionStatus === "IN_PROGRESS";
+      this.dropModelAudioUntil = 0;
+      if (!thinking) {
+        this.modelGenerating = false;
       }
+      this.#emit("turn_complete", { thinking });
+    }
+
+    if (sc.interactionStatus === "IDLE") {
+      this.modelGenerating = false;
+      this.interactionStatus = "IDLE";
+      this.#emit("idle", {});
     }
 
     const fullyIdle =
       sc.interactionStatus === "IDLE" ||
       (sc.turnComplete && this.interactionStatus !== "IN_PROGRESS");
 
-    if (sc.turnComplete || sc.interactionStatus === "IDLE") {
-      if (fullyIdle) {
-        this.modelGenerating = false;
-        this.interactionStatus = "IDLE";
-      }
-      if (this.lastTranscript.trim() && (sc.turnComplete || fullyIdle)) {
-        this.#emit("turn_done", {
-          text: this.lastTranscript.trim(),
-          inProgress: !fullyIdle,
-        });
-        this.lastTranscript = "";
-        if (fullyIdle) this.lastInputTranscript = "";
-      } else if (fullyIdle) {
-        this.lastInputTranscript = "";
-        this.#emit("turn_idle", {});
-      }
-      if (fullyIdle && this.pendingGoAway) {
-        this.#seamlessResume();
-      }
+    if (fullyIdle && this.pendingGoAway) {
+      this.#seamlessResume();
     }
   }
 
@@ -719,21 +709,36 @@ export class GeminiBidiEngine extends EventTarget {
   #enqueuePcm24k(base64Data) {
     const int16 = base64ToInt16(base64Data);
     if (!int16.length) return;
-    this.#ensurePlayAudioContext();
-    const buffer = this.playCtx.createBuffer(1, int16.length, 24000);
-    const ch = buffer.getChannelData(0);
-    for (let i = 0; i < int16.length; i += 1) {
-      ch[i] = int16[i] / 32768;
+    const durMs = int16.length / 24;
+    const startMs = Math.max(performance.now() + 20, this.modelAudioEndsAt);
+    this.modelAudioEndsAt = startMs + durMs;
+    this.echoGate.notePlayback(startMs, this.modelAudioEndsAt, rmsInt16(int16));
+    if (this.playbackTap) {
+      try {
+        this.playbackTap(int16);
+      } catch (_err) {
+        // Ignore tap error
+      }
     }
-    const src = this.playCtx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(this.playCtx.destination);
-    const now = this.playCtx.currentTime;
-    const startAt = Math.max(now + 0.02, this.nextPlayTime);
-    src.start(startAt);
-    this.nextPlayTime = startAt + buffer.duration;
-    this.activeSources.add(src);
-    src.onended = () => this.activeSources.delete(src);
+    try {
+      this.#ensurePlayAudioContext();
+      const buffer = this.playCtx.createBuffer(1, int16.length, 24000);
+      const ch = buffer.getChannelData(0);
+      for (let i = 0; i < int16.length; i += 1) {
+        ch[i] = int16[i] / 32768;
+      }
+      const src = this.playCtx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(this.playCtx.destination);
+      const now = this.playCtx.currentTime;
+      const startAt = Math.max(now + 0.02, this.nextPlayTime);
+      src.start(startAt);
+      this.nextPlayTime = startAt + buffer.duration;
+      this.activeSources.add(src);
+      src.onended = () => this.activeSources.delete(src);
+    } catch (_err) {
+      // Ignore Web Audio errors in restricted environments
+    }
   }
 
   flushPlayback() {
@@ -748,6 +753,8 @@ export class GeminiBidiEngine extends EventTarget {
     if (this.playCtx) {
       this.nextPlayTime = this.playCtx.currentTime;
     }
+    this.modelAudioEndsAt = performance.now();
+    this.echoGate.flushPlayback();
   }
 
   #seamlessResume() {

@@ -524,7 +524,11 @@ export class LiveTurnTracker {
   }
 
   onModelAudio() {
-    if (!this.openModel && this.#lateTarget()) return;
+    if (!this.openModel) {
+      if (this.staleTarget && this.now() < this.staleTarget.until) return;
+      if (this.inputSinceClose) this.lastClosed = null;
+      else if (this.#lateTarget()) return;
+    }
     const om = this.#ensureOpenModel();
     if (om) om.sawAudio = true;
   }

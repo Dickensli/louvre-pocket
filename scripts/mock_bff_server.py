@@ -75,6 +75,19 @@ def synth_pcm24k_chime(duration_s: float = 0.28, freq: float = 528.0) -> str:
     return base64.b64encode(synth_pcm24k_bytes(duration_s, freq)).decode("ascii")
 
 
+def synth_pcm24k_tone(duration_s: float = 0.12, amp: float = 0.2, freq: float = 528.0) -> str:
+    """Synthesizes a steady 24kHz Int16 PCM tone clip for Live streaming + echo-gate testing."""
+    sr = 24000
+    n = int(sr * duration_s)
+    buf = bytearray(n * 2)
+    scale = int(32767 * amp)
+    for i in range(n):
+        t = i / sr
+        val = int(scale * math.sin(2 * math.pi * freq * t))
+        struct.pack_into("<h", buf, i * 2, max(-32768, min(32767, val)))
+    return base64.b64encode(bytes(buf)).decode("ascii")
+
+
 def synth_wav24k(duration_s: float = 0.55, freq: float = 440.0) -> bytes:
     pcm = synth_pcm24k_bytes(duration_s, freq)
     header = struct.pack(
@@ -110,10 +123,16 @@ def ws_encode_frame(payload: bytes, opcode: int = 0x1) -> bytes:
     return bytes(header) + payload
 
 
-async def ws_send_json(writer: asyncio.StreamWriter, obj: dict):
+async def ws_send_json(writer: asyncio.StreamWriter, obj: dict, lock: asyncio.Lock | None = None):
     data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    writer.write(ws_encode_frame(data, opcode=0x1))
-    await writer.drain()
+    frame = ws_encode_frame(data, opcode=0x1)
+    if lock is not None:
+        async with lock:
+            writer.write(frame)
+            await writer.drain()
+    else:
+        writer.write(frame)
+        await writer.drain()
 
 
 async def ws_read_frame(reader: asyncio.StreamReader):
@@ -205,42 +224,6 @@ def mock_answer(
     return build_curator_reply(q, has_image or bool(image_tags), room_ctx, thinking_level.upper())
 
 
-async def stream_live_reply(writer: asyncio.StreamWriter, handle: str, text: str, thinking_level: str):
-    STATE["textQuestions"] += 1
-    reply = build_curator_reply(text, STATE["videoFrames"] > 0, STATE["lastRoomContext"], thinking_level)
-    await ws_send_json(writer, {"sessionResumptionUpdate": {"newHandle": handle, "resumable": False}})
-
-    # Simulate Gemini 4 Live background thinking status when thinkingLevel != MINIMAL
-    if thinking_level in ("LOW", "MEDIUM", "HIGH"):
-        await ws_send_json(writer, {"serverContent": {"interactionStatus": "IN_PROGRESS"}})
-        await asyncio.sleep(0.14)
-
-    chunks = [reply[i : i + 20] for i in range(0, len(reply), 20)]
-    for idx, ch in enumerate(chunks):
-        await ws_send_json(
-            writer,
-            {
-                "serverContent": {
-                    "outputTranscription": {"text": ch},
-                    "modelTurn": {
-                        "parts": (
-                            [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": synth_pcm24k_chime()}}]
-                            if idx == 0
-                            else []
-                        )
-                    },
-                }
-            },
-        )
-        await asyncio.sleep(0.03)
-
-    await ws_send_json(writer, {"sessionResumptionUpdate": {"newHandle": handle, "resumable": True}})
-    await ws_send_json(
-        writer,
-        {"serverContent": {"turnComplete": True, "interactionStatus": "IDLE"}},
-    )
-
-
 async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, headers: dict):
     key = headers.get("sec-websocket-key", "")
     accept = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode()).digest()).decode()
@@ -267,14 +250,141 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
     handle = f"mock-g4-handle-s{session_id}-{int(time.time()) % 10000}"
     session_thinking = "MINIMAL"
 
+    conn = {
+        "context_texts": [],
+        "last_frame_tag": "",
+        "speaking_task": None,
+        "is_speaking": False,
+        "speech_chunks": 0,
+        "silent_chunks": 0,
+        "barge_loud_chunks": 0,
+        "ws_lock": asyncio.Lock(),
+    }
+
+    async def cancel_speaking(send_interrupted: bool = True):
+        task = conn["speaking_task"]
+        if task is None:
+            return
+        was_speaking = conn["is_speaking"]
+        conn["speaking_task"] = None
+        conn["is_speaking"] = False
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        if send_interrupted and was_speaking:
+            await ws_send_json(writer, {"serverContent": {"interrupted": True}}, conn["ws_lock"])
+
+    async def run_live_reply(user_text: str, is_audio_turn: bool = False, extra_tags: list[str] | None = None):
+        try:
+            conn["is_speaking"] = True
+            STATE["textQuestions"] += 1
+            tags = list(extra_tags) if extra_tags else ([conn["last_frame_tag"]] if conn["last_frame_tag"] else [])
+            reply = mock_answer(
+                user_text,
+                conn["context_texts"],
+                tags,
+                has_image=bool(tags or STATE["videoFrames"] > 0),
+                room_ctx=STATE["lastRoomContext"],
+                thinking_level=session_thinking.lower(),
+            )
+            if user_text:
+                conn["context_texts"].append(user_text)
+            if reply:
+                conn["context_texts"].append(reply)
+
+            await ws_send_json(
+                writer,
+                {"sessionResumptionUpdate": {"newHandle": handle, "resumable": False}},
+                conn["ws_lock"],
+            )
+
+            if session_thinking in ("LOW", "MEDIUM", "HIGH"):
+                await ws_send_json(writer, {"serverContent": {"interactionStatus": "IN_PROGRESS"}}, conn["ws_lock"])
+                await asyncio.sleep(0.10)
+
+            if reply.endswith("。") and len(reply) > 1:
+                main_reply, late_tail = reply[:-1], "。"
+            else:
+                main_reply, late_tail = reply, "。"
+            pieces = [main_reply[i : i + 8] for i in range(0, len(main_reply), 8)] or [main_reply]
+
+            in1 = ""
+            in2 = ""
+            if is_audio_turn and user_text:
+                mid = max(1, len(user_text) // 2)
+                in1, in2 = user_text[:mid], user_text[mid:]
+                await ws_send_json(writer, {"serverContent": {"inputTranscription": {"text": in1}}}, conn["ws_lock"])
+
+            for idx, ch in enumerate(pieces):
+                await ws_send_json(
+                    writer,
+                    {
+                        "serverContent": {
+                            "outputTranscription": {"text": ch},
+                            "modelTurn": {
+                                "parts": [
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "audio/pcm;rate=24000",
+                                            "data": synth_pcm24k_tone(duration_s=0.12, amp=0.2, freq=528.0),
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    },
+                    conn["ws_lock"],
+                )
+                if is_audio_turn and idx == 0 and in2:
+                    await ws_send_json(
+                        writer,
+                        {"serverContent": {"inputTranscription": {"text": in2}}},
+                        conn["ws_lock"],
+                    )
+                await asyncio.sleep(0.12)
+
+            conn["is_speaking"] = False
+            await ws_send_json(
+                writer,
+                {"sessionResumptionUpdate": {"newHandle": handle, "resumable": True}},
+                conn["ws_lock"],
+            )
+            done_sc = {"generationComplete": True, "turnComplete": True}
+            if session_thinking in ("LOW", "MEDIUM", "HIGH"):
+                done_sc["interactionStatus"] = "IDLE"
+            await ws_send_json(writer, {"serverContent": done_sc}, conn["ws_lock"])
+
+            await asyncio.sleep(0.15)
+            await ws_send_json(
+                writer,
+                {"serverContent": {"outputTranscription": {"text": late_tail}}},
+                conn["ws_lock"],
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            conn["is_speaking"] = False
+
+    async def start_reply(user_text: str, is_audio_turn: bool = False, extra_tags: list[str] | None = None):
+        await cancel_speaking(send_interrupted=True)
+        conn["speaking_task"] = asyncio.create_task(
+            run_live_reply(user_text, is_audio_turn=is_audio_turn, extra_tags=extra_tags)
+        )
+
     try:
         while True:
             opcode, raw = await ws_read_frame(reader)
             if opcode is None or opcode == 0x8:
                 break
             if opcode == 0x9:
-                writer.write(ws_encode_frame(raw, opcode=0xA))
-                await writer.drain()
+                async with conn["ws_lock"]:
+                    writer.write(ws_encode_frame(raw, opcode=0xA))
+                    await writer.drain()
                 continue
             if opcode not in (0x1, 0x2):
                 continue
@@ -308,10 +418,11 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                 first_part = sys_parts[0] if isinstance(sys_parts, list) and sys_parts and isinstance(sys_parts[0], dict) else {}
                 STATE["lastRoomContext"] = extract_context_headline(first_part.get("text", ""))
                 STATE["lastHandle"] = handle
-                await ws_send_json(writer, {"setupComplete": {}})
+                await ws_send_json(writer, {"setupComplete": {}}, conn["ws_lock"])
                 await ws_send_json(
                     writer,
                     {"sessionResumptionUpdate": {"newHandle": handle, "resumable": True}},
+                    conn["ws_lock"],
                 )
                 continue
 
@@ -330,12 +441,52 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                 ri = msg.get("realtimeInput")
                 if not isinstance(ri, dict):
                     continue
-                if "video" in ri:
+                if "video" in ri and isinstance(ri["video"], dict):
                     STATE["videoFrames"] += 1
-                if "audio" in ri:
+                    vtag = extract_image_tag(str(ri["video"].get("data") or ""))
+                    if vtag:
+                        conn["last_frame_tag"] = vtag
+                if "audio" in ri and isinstance(ri["audio"], dict):
                     STATE["audioChunks"] += 1
+                    try:
+                        raw_pcm = base64.b64decode(str(ri["audio"].get("data") or ""), validate=False)
+                    except Exception:
+                        raw_pcm = b""
+                    n_samples = len(raw_pcm) // 2
+                    if n_samples > 0:
+                        samples = struct.unpack(f"<{n_samples}h", raw_pcm[: n_samples * 2])
+                        rms = math.sqrt(sum((s / 32768.0) ** 2 for s in samples) / n_samples)
+                    else:
+                        rms = 0.0
+
+                    if conn["is_speaking"]:
+                        if rms > 0.03:
+                            conn["barge_loud_chunks"] += 1
+                        else:
+                            conn["barge_loud_chunks"] = 0
+                        if conn["barge_loud_chunks"] >= 2:
+                            conn["barge_loud_chunks"] = 0
+                            await cancel_speaking(send_interrupted=True)
+                            conn["speech_chunks"] = 2
+                            conn["silent_chunks"] = 0
+                    else:
+                        if rms > 0.02:
+                            conn["speech_chunks"] += 1
+                            conn["silent_chunks"] = 0
+                        elif conn["speech_chunks"] >= 5:
+                            conn["silent_chunks"] += 1
+                            if conn["silent_chunks"] >= 8:
+                                conn["speech_chunks"] = 0
+                                conn["silent_chunks"] = 0
+                                await start_reply("这幅画是谁画的", is_audio_turn=True)
+                        else:
+                            conn["speech_chunks"] = 0
+                if ri.get("audioStreamEnd") and not conn["is_speaking"] and conn["speech_chunks"] >= 5:
+                    conn["speech_chunks"] = 0
+                    conn["silent_chunks"] = 0
+                    await start_reply("这幅画是谁画的", is_audio_turn=True)
                 if ri.get("text"):
-                    await stream_live_reply(writer, handle, str(ri["text"]), session_thinking)
+                    await start_reply(str(ri["text"]), is_audio_turn=False)
                 continue
 
             if "clientContent" in msg:
@@ -343,18 +494,34 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                 if not isinstance(cc, dict):
                     continue
                 turns = cc.get("turns")
-                text = ""
+                last_user_text = ""
+                turn_tags = []
                 if isinstance(turns, list):
                     STATE["clientContentTurns"] += len(turns)
-                if isinstance(turns, list) and turns and isinstance(turns[0], dict):
-                    parts = turns[0].get("parts")
-                    if isinstance(parts, list) and parts and isinstance(parts[0], dict):
-                        text = str(parts[0].get("text") or "")
+                    for t in turns:
+                        if not isinstance(t, dict):
+                            continue
+                        parts = t.get("parts")
+                        if not isinstance(parts, list):
+                            continue
+                        for p in parts:
+                            if not isinstance(p, dict):
+                                continue
+                            if isinstance(p.get("text"), str) and p["text"].strip():
+                                conn["context_texts"].append(p["text"])
+                                if t.get("role", "user") == "user":
+                                    last_user_text = p["text"]
+                            inline = p.get("inlineData")
+                            if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+                                tag = extract_image_tag(inline["data"])
+                                if tag:
+                                    conn["last_frame_tag"] = tag
+                                    turn_tags.append(tag)
                 if not cc.get("turnComplete", False):
-                    STATE["lastRoomContext"] = text[:72]
                     continue
-                await stream_live_reply(writer, handle, text, session_thinking)
+                await start_reply(last_user_text, is_audio_turn=False, extra_tags=turn_tags)
     finally:
+        await cancel_speaking(send_interrupted=False)
         STATE["activeWsWriters"].discard(writer)
         try:
             writer.close()
@@ -622,6 +789,32 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             await send_http(writer, 200, "audio/wav", wav)
             return
 
+        if path == "/api/transcribe" and method == "POST":
+            if STATE["healthMode"] == "captive":
+                await send_http(writer, 200, "text/html; charset=utf-8", b"<html><body>Louvre Wi-Fi Portal</body></html>")
+                return
+            try:
+                req_data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid JSON"}')
+                return
+            if not isinstance(req_data, dict):
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"JSON body must be an object"}')
+                return
+            raw_audio = req_data.get("audioBase64")
+            mime_type = str(req_data.get("mimeType") or "").strip().lower()
+            if not isinstance(raw_audio, str) or not raw_audio.strip() or mime_type != "audio/wav":
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid audioBase64 or mimeType"}')
+                return
+            STATE["transcribeCalls"] += 1
+            await send_http(
+                writer,
+                200,
+                "application/json; charset=utf-8",
+                json.dumps({"ok": True, "text": "这幅画是谁画的"}, ensure_ascii=False).encode("utf-8"),
+            )
+            return
+
         if path == "/api/voices" and method == "POST":
             if body:
                 try:
@@ -795,19 +988,27 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 return
 
             context_texts = []
+            image_tags = []
+            has_img = False
             for turn in contents[:-1]:
                 parts = turn.get("parts")
                 if not isinstance(parts, list):
                     continue
                 for p in parts:
-                    if isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"].strip():
+                    if not isinstance(p, dict):
+                        continue
+                    if isinstance(p.get("text"), str) and p["text"].strip():
                         context_texts.append(p["text"])
+                    inline = p.get("inlineData")
+                    if isinstance(inline, dict) and isinstance(inline.get("data"), str) and inline["data"]:
+                        has_img = True
+                        tag = extract_image_tag(inline["data"])
+                        if tag:
+                            image_tags.append(tag)
             last_parts = contents[-1].get("parts")
             if not isinstance(last_parts, list):
                 last_parts = []
             q_parts = []
-            image_tags = []
-            has_img = False
             for p in last_parts:
                 if not isinstance(p, dict):
                     continue
@@ -881,6 +1082,44 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 return
             model_raw = str(req_data.get("model") or "")
             model_name = model_raw[len("models/") :] if model_raw.startswith("models/") else model_raw
+            if model_name == "gemini-3.5-transcribe":
+                inp = req_data.get("input")
+                ok_wav = False
+                if isinstance(inp, list) and inp and isinstance(inp[0], dict) and inp[0].get("type") == "audio":
+                    b64_wav = inp[0].get("data")
+                    if isinstance(b64_wav, str) and b64_wav.strip():
+                        try:
+                            raw_wav = base64.b64decode(re.sub(r"\s+", "", b64_wav), validate=False)
+                            ok_wav = len(raw_wav) >= 12 and raw_wav[:4] == b"RIFF" and raw_wav[8:12] == b"WAVE"
+                        except Exception:
+                            ok_wav = False
+                if not ok_wav:
+                    await send_http(
+                        writer,
+                        400,
+                        "application/json; charset=utf-8",
+                        json.dumps({"error": {"code": 400, "message": "input[0] must be audio with RIFF/WAVE data", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                    )
+                    return
+                STATE["transcribeCalls"] += 1
+                await send_http(
+                    writer,
+                    200,
+                    "application/json; charset=utf-8",
+                    json.dumps(
+                        {
+                            "status": "completed",
+                            "steps": [
+                                {
+                                    "type": "model_output",
+                                    "content": [{"type": "text", "text": "这幅画是谁画的"}],
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
+                )
+                return
             if model_name == "gemini-3.8-flash-tts":
                 STATE["ttsCalls"] += 1
                 wav_b64 = base64.b64encode(synth_wav24k(duration_s=0.45, freq=493.88)).decode("ascii")

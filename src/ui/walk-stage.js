@@ -16,6 +16,7 @@
  *    [📷 Camera] [🖼️ Photo] [ Input text ... 🎤 ASR  ➤ Send ] [🎙️ Live (hands-free continuous toggle)]
  */
 
+import { transcribePcm16 } from "../engine/gemini-transcribe.js";
 import { clear, el, showToast } from "./dom.js";
 
 export class WalkStageView {
@@ -43,6 +44,12 @@ export class WalkStageView {
     this.micActive = false;
     this.asrListening = false;
     this.asrRec = null;
+    this.voiceNoteSession = null;
+    this.voiceNoteTranscribing = false;
+    this.voiceNoteStatus = "";
+    this.voiceNoteLevel = 0;
+    this.voiceNoteStartedAt = 0;
+    this.voiceNoteTimer = null;
     this.pendingPhotoB64 = "";
     this.composerDraft = "";
     this.asking = false;
@@ -58,6 +65,9 @@ export class WalkStageView {
 
     // Persistent dock element refs (built once, patched in place)
     this.dockBuilt = false;
+    this.voiceStatusEl = null;
+    this.voiceLabelEl = null;
+    this.voiceLevelFillEl = null;
     this.attachRowEl = null;
     this.attachThumbEl = null;
     this.attachHintEl = null;
@@ -191,6 +201,22 @@ export class WalkStageView {
     const rec = this.asrRec;
     this.asrRec = null;
     this.asrListening = false;
+    if (this.voiceNoteTimer) {
+      window.clearInterval(this.voiceNoteTimer);
+      this.voiceNoteTimer = null;
+    }
+    if (this.voiceNoteSession) {
+      const s = this.voiceNoteSession;
+      this.voiceNoteSession = null;
+      try {
+        s.abort();
+      } catch (_e) {
+        // Ignore
+      }
+    }
+    this.voiceNoteTranscribing = false;
+    this.voiceNoteStatus = "";
+    this.voiceNoteLevel = 0;
     if (rec) {
       try {
         rec.abort ? rec.abort() : rec.stop();
@@ -246,7 +272,7 @@ export class WalkStageView {
     this.renderDock();
   }
 
-  async openCameraInline({ synthetic = false } = {}) {
+  async openCameraInline({ synthetic = false, label = "" } = {}) {
     const myEpoch = ++this.cameraEpoch;
     this.cameraOpen = true;
     this.cameraSynthetic = Boolean(synthetic);
@@ -255,7 +281,7 @@ export class WalkStageView {
     this.renderDock();
     const art = this.getActiveArtwork();
     const ok = synthetic
-      ? await this.ctx.camera.startSyntheticFeed(this.videoEl, art)
+      ? await this.ctx.camera.startSyntheticFeed(this.videoEl, art, { label })
       : await this.ctx.camera.start(this.videoEl);
     if (myEpoch !== this.cameraEpoch) {
       return false;
@@ -297,6 +323,7 @@ export class WalkStageView {
    */
   async enterLiveMode({ skipMic = false } = {}) {
     const myEpoch = ++this.liveEpoch;
+    this.#stopAsrIfActive();
     if (this.ctx.getPrefs().execMode === "local") {
       this.ctx.updatePrefs({ execMode: "api", offlineLock: false });
       showToast("已切到 API 模式，正在连接 Gemini 4 Live...");
@@ -1490,6 +1517,13 @@ export class WalkStageView {
     if (this.dockBuilt && this.dockEl.firstChild) return;
     clear(this.dockEl);
 
+    this.voiceLabelEl = el("span", { text: "" });
+    this.voiceLevelFillEl = el("div", { class: "composer-voice-level-fill", style: { width: "0%" } });
+    this.voiceStatusEl = el("div", { class: "composer-voice-status hidden" }, [
+      this.voiceLabelEl,
+      el("div", { class: "composer-voice-level" }, [this.voiceLevelFillEl]),
+    ]);
+
     this.attachThumbEl = el("img", {
       class: "attach-thumb",
       src: "",
@@ -1607,7 +1641,7 @@ export class WalkStageView {
         class: "composer-inline-btn",
         type: "button",
         "aria-label": "语音输入转文字 (ASR)",
-        onClick: () => this.#toggleAsrDictation(),
+        onClick: () => this.#handleVoiceNoteClick(),
       },
       ["🎤"]
     );
@@ -1635,6 +1669,7 @@ export class WalkStageView {
       ["🎙️ Live"]
     );
 
+    this.dockEl.appendChild(this.voiceStatusEl);
     this.dockEl.appendChild(this.attachRowEl);
     this.dockEl.appendChild(
       el("div", { class: "composer-row" }, [
@@ -1675,7 +1710,15 @@ export class WalkStageView {
 
     this.asrBtnEl.classList.toggle("hidden", this.liveActive);
     this.asrBtnEl.classList.toggle("is-recording", this.asrListening);
+    this.asrBtnEl.disabled = this.voiceNoteTranscribing;
     this.asrBtnEl.textContent = this.asrListening ? "⏹" : "🎤";
+
+    const showVoiceStatus = Boolean(this.voiceNoteStatus) && !this.liveActive;
+    this.voiceStatusEl.classList.toggle("hidden", !showVoiceStatus);
+    if (showVoiceStatus) {
+      this.voiceLabelEl.textContent = this.voiceNoteStatus;
+      this.voiceLevelFillEl.style.width = `${Math.max(4, Math.min(100, Math.round(this.voiceNoteLevel * 400)))}%`;
+    }
 
     this.sendBtnEl.disabled = this.asking;
     this.sendBtnEl.textContent = this.asking ? "…" : "➤";
@@ -1756,6 +1799,125 @@ export class WalkStageView {
       );
     }
     this.render();
+  }
+
+  #handleVoiceNoteClick() {
+    const prefs = this.ctx.getPrefs();
+    if (prefs.execMode === "local" || prefs.offlineLock) {
+      this.#toggleAsrDictation();
+      return;
+    }
+    this.#toggleApiVoiceNote();
+  }
+
+  async #toggleApiVoiceNote() {
+    if (this.voiceNoteSession) {
+      this.voiceNoteSession.stop();
+      return;
+    }
+    if (this.voiceNoteTranscribing || this.liveActive) return;
+
+    const myEpoch = this.askEpoch;
+    let acquired = false;
+    try {
+      const ok = await this.ctx.mic.acquire();
+      acquired = ok;
+      if (myEpoch !== this.askEpoch || this.liveActive) {
+        return;
+      }
+      if (!ok) {
+        showToast("无法启动麦克风，请检查浏览器权限");
+        return;
+      }
+
+      this.voiceNoteStartedAt = Date.now();
+      this.voiceNoteLevel = 0;
+      this.voiceNoteStatus = "🎙️ 录音中 0.0s… 点 ⏹ 结束";
+      this.asrListening = true;
+      const session = this.ctx.mic.startUtterance({
+        maxMs: 30000,
+        silenceMs: 1500,
+        startTimeoutMs: 8000,
+        onLevel: (rms) => {
+          if (this.voiceNoteSession !== session) return;
+          this.voiceNoteLevel = rms;
+          if (this.voiceLevelFillEl) {
+            this.voiceLevelFillEl.style.width = `${Math.max(4, Math.min(100, Math.round(rms * 400)))}%`;
+          }
+        },
+      });
+      this.voiceNoteSession = session;
+      this.voiceNoteTimer = window.setInterval(() => {
+        if (this.voiceNoteSession !== session) return;
+        const sec = ((Date.now() - this.voiceNoteStartedAt) / 1000).toFixed(1);
+        this.voiceNoteStatus = `🎙️ 录音中 ${sec}s… 点 ⏹ 结束`;
+        if (this.voiceLabelEl) {
+          this.voiceLabelEl.textContent = this.voiceNoteStatus;
+        }
+      }, 200);
+      this.renderDock();
+
+      const rec = await session.done;
+      if (this.voiceNoteTimer) {
+        window.clearInterval(this.voiceNoteTimer);
+        this.voiceNoteTimer = null;
+      }
+      if (this.voiceNoteSession === session) {
+        this.voiceNoteSession = null;
+      }
+      this.asrListening = false;
+
+      if (myEpoch !== this.askEpoch || this.liveActive) {
+        return;
+      }
+      if (!rec.ok) {
+        this.voiceNoteStatus = "";
+        this.voiceNoteLevel = 0;
+        this.renderDock();
+        if (rec.reason !== "aborted") {
+          showToast("没有听到声音，请再试一次");
+        }
+        return;
+      }
+
+      this.voiceNoteTranscribing = true;
+      this.voiceNoteStatus = "转写中…";
+      this.voiceNoteLevel = 0.25;
+      this.renderDock();
+
+      const res = await transcribePcm16({
+        prefs: this.ctx.getPrefs(),
+        int16: rec.int16,
+      });
+      if (myEpoch !== this.askEpoch || this.liveActive) {
+        return;
+      }
+      if (!res.ok || !res.text) {
+        showToast(res.error || "语音转写失败，请重试");
+        return;
+      }
+      const cur = (this.inputEl?.value ?? this.composerDraft ?? "").trim();
+      const nextVal = cur ? `${cur} ${res.text.trim()}` : res.text.trim();
+      this.composerDraft = nextVal;
+      if (this.inputEl) {
+        this.inputEl.value = nextVal;
+        this.inputEl.focus();
+      }
+    } finally {
+      if (this.voiceNoteTimer) {
+        window.clearInterval(this.voiceNoteTimer);
+        this.voiceNoteTimer = null;
+      }
+      if (acquired) {
+        this.ctx.mic.release({ keepWarm: true });
+      }
+      this.voiceNoteSession = null;
+      this.asrListening = false;
+      this.voiceNoteTranscribing = false;
+      this.voiceNoteStatus = "";
+      this.voiceNoteLevel = 0;
+      this.renderDock();
+    }
   }
 
   #toggleAsrDictation() {

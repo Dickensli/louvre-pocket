@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""Real-API & Mock-API Contract Probe for Museum Pocket v2.
+
+Tests public Gemini Developer API (or loopback mock_bff_server.py) endpoints directly:
+- Models listing (Hydrogen, Live, TTS, Transcribe)
+- generateContent text, multi-turn history, image digits, and old vs new thinking config
+- Interactions API audio transcription (and Hydrogen fallback) + TTS
+- BidiGenerateContent Live WebSocket setup, text turn, seeded recall, photo+text,
+  16 kHz PCM audio input + transcription, barge-in -> interrupted, and contextUpdate.
+
+Usage:
+  uv run --with aiohttp python3 scripts/real_api_probe.py --key-file /path/to/key --out probe.json
+  GEMINI_API_KEY=mock-key python3 scripts/real_api_probe.py --base-url http://127.0.0.1:8792
+"""
+import argparse
+import asyncio
+import base64
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+
+from aiohttp import ClientSession, ClientTimeout, WSMsgType
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BASE = "https://generativelanguage.googleapis.com"
+SAMPLE_MP3 = ROOT / "museums" / "louvre" / "audio" / "010062370.mp3"
+
+CN_DIGITS = str.maketrans("零〇一二两三四五六七八九０１２３４５６７８９", "0012234567890123456789")
+
+
+def mask_secrets(text: str) -> str:
+    s = re.sub(r"AIza[0-9A-Za-z_-]{8,}", "AIza***", str(text or ""))
+    return re.sub(r"([?&]key=)[^&\s\"']+", r"\1***", s, flags=re.I)
+
+
+def normalize_digits(text: str) -> str:
+    s = str(text or "").translate(CN_DIGITS)
+    return re.sub(r"[\s,，\-_.。]", "", s)
+
+
+def is_loopback_base(base_url: str) -> bool:
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost")
+
+
+def make_digit_jpeg_bytes(digits: str, append_mock_tag: bool) -> bytes:
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#10141C:s=400x300",
+            "-vf",
+            f"drawtext=text='{digits}':fontcolor=white:fontsize=110:x=(w-text_w)/2:y=(h-text_h)/2",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=20,
+    )
+    data = proc.stdout
+    if append_mock_tag:
+        data += f"E2E:{digits}".encode("ascii")
+    return data
+
+
+def make_speech_wav_16k(seconds: int = 5) -> bytes:
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-i",
+            str(SAMPLE_MP3),
+            "-t",
+            str(seconds),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-f",
+            "wav",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=20,
+    )
+    return proc.stdout
+
+
+def make_speech_pcm16_16k(seconds: int = 4) -> bytes:
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-i",
+            str(SAMPLE_MP3),
+            "-t",
+            str(seconds),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=20,
+    )
+    return proc.stdout
+
+
+def make_loud_tone_pcm16_16k(seconds: float = 1.0, amp: float = 0.4, freq: float = 440.0) -> bytes:
+    n = int(16000 * seconds)
+    buf = bytearray(n * 2)
+    scale = int(32767 * amp)
+    for i in range(n):
+        v = int(scale * math.sin(2 * math.pi * freq * (i / 16000.0)))
+        struct.pack_into("<h", buf, i * 2, max(-32768, min(32767, v)))
+    return bytes(buf)
+
+
+def extract_gen_text(data: dict) -> str:
+    cands = data.get("candidates") or []
+    if not cands:
+        return ""
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)).strip()
+
+
+def extract_inter_text(data: dict) -> str:
+    if isinstance(data.get("output_text"), str) and data["output_text"].strip():
+        return data["output_text"].strip()
+    out = []
+    for step in data.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        for c in step.get("content") or []:
+            if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str):
+                out.append(c["text"])
+    return "".join(out).strip()
+
+
+def ws_url_for(base_url: str, key: str) -> str:
+    ws_base = re.sub(r"^http", "ws", base_url.rstrip("/"))
+    return (
+        f"{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        f"?key={urllib.parse.quote(key)}"
+    )
+
+
+async def live_connect_and_setup(session: ClientSession, base_url: str, key: str):
+    ws = await session.ws_connect(ws_url_for(base_url, key), heartbeat=15.0)
+    await ws.send_json(
+        {
+            "setup": {
+                "model": "models/gemini-4-live",
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Leda"}}},
+                },
+                "outputAudioTranscription": {},
+                "inputAudioTranscription": {},
+                "systemInstruction": {"parts": [{"text": "你是博物馆向导，请用简短中文回答。"}]},
+            }
+        }
+    )
+    while True:
+        msg = await asyncio.wait_for(ws.receive(), timeout=15.0)
+        if msg.type == WSMsgType.TEXT:
+            obj = json.loads(msg.data)
+            if "setupComplete" in obj:
+                return ws
+        elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+            raise RuntimeError(f"WS closed during setup: {msg.type} {msg.data}")
+
+
+async def collect_live_turn(ws, timeout_s: float = 25.0):
+    events = []
+    in_text = []
+    out_text = []
+    audio_chunks = 0
+    interrupted = False
+    deadline = asyncio.get_event_loop().time() + timeout_s
+    while True:
+        rem = deadline - asyncio.get_event_loop().time()
+        if rem <= 0:
+            break
+        msg = await asyncio.wait_for(ws.receive(), timeout=rem)
+        if msg.type != WSMsgType.TEXT:
+            if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                break
+            continue
+        obj = json.loads(msg.data)
+        sc = obj.get("serverContent")
+        if not isinstance(sc, dict):
+            continue
+        if sc.get("interactionStatus"):
+            events.append(f"status:{sc['interactionStatus']}")
+        if isinstance(sc.get("inputTranscription"), dict) and sc["inputTranscription"].get("text"):
+            events.append("inputTranscription")
+            in_text.append(sc["inputTranscription"]["text"])
+        mt = sc.get("modelTurn")
+        if isinstance(mt, dict) and isinstance(mt.get("parts"), list):
+            for p in mt["parts"]:
+                if isinstance(p, dict) and p.get("text") and not p.get("thought"):
+                    events.append("modelTurn.text")
+                    out_text.append(p["text"])
+                if isinstance(p, dict) and isinstance(p.get("inlineData"), dict):
+                    events.append("modelTurn.audio")
+                    audio_chunks += 1
+        if isinstance(sc.get("outputTranscription"), dict) and sc["outputTranscription"].get("text"):
+            events.append("outputTranscription")
+            out_text.append(sc["outputTranscription"]["text"])
+        if sc.get("interrupted"):
+            events.append("interrupted")
+            interrupted = True
+            break
+        if sc.get("turnComplete") and sc.get("interactionStatus") != "IN_PROGRESS":
+            events.append("turnComplete")
+            break
+    return {
+        "events": events,
+        "input": "".join(in_text).strip(),
+        "output": "".join(out_text).strip(),
+        "audio_chunks": audio_chunks,
+        "interrupted": interrupted,
+    }
+
+
+async def run_probe(base_url: str, key: str) -> dict:
+    base = base_url.rstrip("/")
+    is_mock = is_loopback_base(base)
+    headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+    results = []
+
+    def record(name: str, required: bool, ok: bool, detail: str):
+        status = "PASS" if ok else ("FAIL" if required else "INFO")
+        clean = mask_secrets(detail)
+        print(f"{status} {name} {clean}")
+        results.append({"name": name, "required": required, "ok": ok, "status": status, "detail": clean})
+
+    timeout = ClientTimeout(total=45)
+    async with ClientSession(timeout=timeout) as session:
+        # 1. models
+        try:
+            async with session.get(f"{base}/v1beta/models", headers={"x-goog-api-key": key}) as r:
+                data = await r.json()
+                names = {str(m.get("name", "")).removeprefix("models/") for m in data.get("models", [])}
+                want = {"gemini-4-hydrogen", "gemini-4-live", "gemini-3.8-flash-tts", "gemini-3.5-transcribe"}
+                missing = sorted(want - names)
+                record("models", True, r.status == 200 and not missing, f"status={r.status}, missing={missing}")
+        except Exception as exc:
+            record("models", True, False, str(exc))
+
+        # 2. text_new
+        try:
+            async with session.post(
+                f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
+                headers=headers,
+                json={
+                    "contents": [{"role": "user", "parts": [{"text": "请用一句话介绍卢浮宫的《蒙娜丽莎》。"}]}],
+                    "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
+                },
+            ) as r:
+                data = await r.json()
+                txt = extract_gen_text(data)
+                record("text_new", True, r.status == 200 and len(txt) > 5, f"status={r.status}, len={len(txt)}")
+        except Exception as exc:
+            record("text_new", True, False, str(exc))
+
+        # 3. text_old (informational)
+        try:
+            async with session.post(
+                f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
+                headers=headers,
+                json={
+                    "contents": [{"role": "user", "parts": [{"text": "请详细介绍卢浮宫《蒙娜丽莎》的历史背景与艺术价值。"}]}],
+                    "generationConfig": {"maxOutputTokens": 560},
+                },
+            ) as r:
+                data = await r.json()
+                txt = extract_gen_text(data)
+                fr = (data.get("candidates") or [{}])[0].get("finishReason", "")
+                record("text_old", False, not txt, f"status={r.status}, finishReason={fr}, len={len(txt)}")
+        except Exception as exc:
+            record("text_old", False, False, str(exc))
+
+        # 4. text_history
+        try:
+            async with session.post(
+                f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
+                headers=headers,
+                json={
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "请记住暗号是蓝孔雀，只需回复“记住了”。"}]},
+                        {"role": "model", "parts": [{"text": "记住了。"}]},
+                        {"role": "user", "parts": [{"text": "我刚才让你记住的暗号是什么？"}]},
+                    ],
+                    "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
+                },
+            ) as r:
+                data = await r.json()
+                txt = extract_gen_text(data)
+                record("text_history", True, r.status == 200 and "蓝孔雀" in txt, f"reply={txt[:60]}")
+        except Exception as exc:
+            record("text_history", True, False, str(exc))
+
+        # 5. image_digits
+        try:
+            jpg = make_digit_jpeg_bytes("4729", append_mock_tag=is_mock)
+            b64_jpg = base64.b64encode(jpg).decode("ascii")
+            async with session.post(
+                f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
+                headers=headers,
+                json={
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {"inlineData": {"mimeType": "image/jpeg", "data": b64_jpg}},
+                                {"text": "这张图里的四位数字是多少？只回答数字。"},
+                            ],
+                        }
+                    ],
+                    "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
+                },
+            ) as r:
+                data = await r.json()
+                txt = extract_gen_text(data)
+                record("image_digits", True, r.status == 200 and "4729" in normalize_digits(txt), f"reply={txt[:60]}")
+        except Exception as exc:
+            record("image_digits", True, False, str(exc))
+
+        # 6. transcribe (primary, bare-name, hydrogen fallback)
+        try:
+            wav_bytes = make_speech_wav_16k(5)
+            wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+            winner = ""
+            tx_text = ""
+            for label, m_name in [("primary(models/)", "models/gemini-3.5-transcribe"), ("bare", "gemini-3.5-transcribe")]:
+                async with session.post(
+                    f"{base}/v1beta/interactions",
+                    headers=headers,
+                    json={
+                        "model": m_name,
+                        "input": [{"type": "audio", "data": wav_b64, "mime_type": "audio/wav"}],
+                        "store": False,
+                    },
+                ) as r:
+                    if r.status == 200:
+                        txt = extract_inter_text(await r.json())
+                        if txt:
+                            winner = label
+                            tx_text = txt
+                            break
+            if not winner:
+                async with session.post(
+                    f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
+                    headers=headers,
+                    json={
+                        "contents": [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {"inlineData": {"mimeType": "audio/wav", "data": wav_b64}},
+                                    {"text": "请逐字转写这段语音，只输出转写文本，不要添加任何解释。"},
+                                ],
+                            }
+                        ],
+                        "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
+                    },
+                ) as r:
+                    if r.status == 200:
+                        txt = extract_gen_text(await r.json())
+                        if txt:
+                            winner = "hydrogen-fallback"
+                            tx_text = txt
+            record("transcribe", True, bool(winner and tx_text), f"via={winner or 'none'}, text={tx_text[:50]}")
+        except Exception as exc:
+            record("transcribe", True, False, str(exc))
+
+        # 7. tts (informational)
+        try:
+            async with session.post(
+                f"{base}/v1beta/interactions",
+                headers=headers,
+                json={
+                    "model": "gemini-3.8-flash-tts",
+                    "input": [{"type": "user_input", "content": [{"type": "text", "text": "欢迎来到卢浮宫。"}]}],
+                    "response_format": {"type": "audio"},
+                    "generation_config": {"speech_config": [{"voice": "Leda"}]},
+                },
+            ) as r:
+                ok_tts = False
+                if r.status == 200:
+                    d = await r.json()
+                    ok_tts = any(
+                        c.get("type") == "audio" and c.get("data")
+                        for s in (d.get("steps") or [])
+                        for c in (s.get("content") or [])
+                        if isinstance(c, dict)
+                    )
+                record("tts", False, ok_tts, f"status={r.status}, hasAudio={ok_tts}")
+        except Exception as exc:
+            record("tts", False, False, str(exc))
+
+        # 8..15 Live WS checks
+        ws = None
+        try:
+            ws = await live_connect_and_setup(session, base, key)
+            record("live_setup", True, True, "setupComplete received")
+
+            # live_text
+            await ws.send_json({"realtimeInput": {"text": "你好，请用一句话介绍蒙娜丽莎。"}})
+            t_res = await collect_live_turn(ws)
+            ev_summary = ",".join(dict.fromkeys(t_res["events"]))
+            record(
+                "live_text",
+                True,
+                bool(t_res["output"] or t_res["audio_chunks"] > 0),
+                f"events=[{ev_summary}], out={t_res['output'][:40]}",
+            )
+
+            # live_seed_recall
+            await ws.send_json(
+                {
+                    "clientContent": {
+                        "turns": [
+                            {"role": "user", "parts": [{"text": "请记住暗号是蓝孔雀"}]},
+                            {"role": "model", "parts": [{"text": "记住了。"}]},
+                        ],
+                        "turnComplete": False,
+                    }
+                }
+            )
+            await ws.send_json({"realtimeInput": {"text": "我刚才让你记住的暗号是什么？"}})
+            s_res = await collect_live_turn(ws)
+            record("live_seed_recall", True, "蓝孔雀" in s_res["output"], f"out={s_res['output'][:50]}")
+
+            # live_photo_video_text
+            jpg_8315 = make_digit_jpeg_bytes("8315", append_mock_tag=is_mock)
+            b64_8315 = base64.b64encode(jpg_8315).decode("ascii")
+            await ws.send_json({"realtimeInput": {"video": {"mimeType": "image/jpeg", "data": b64_8315}}})
+            await asyncio.sleep(0.35)
+            await ws.send_json({"realtimeInput": {"text": "这张图里的四位数字是多少？只回答数字。"}})
+            pv_res = await collect_live_turn(ws)
+            record(
+                "live_photo_video_text",
+                True,
+                "8315" in normalize_digits(pv_res["output"]),
+                f"out={pv_res['output'][:50]}",
+            )
+
+            # live_photo_client_content (informational)
+            jpg_4729 = make_digit_jpeg_bytes("4729", append_mock_tag=is_mock)
+            b64_4729 = base64.b64encode(jpg_4729).decode("ascii")
+            await ws.send_json(
+                {
+                    "clientContent": {
+                        "turns": [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {"inlineData": {"mimeType": "image/jpeg", "data": b64_4729}},
+                                    {"text": "这张图里的四位数字是多少？只回答数字。"},
+                                ],
+                            }
+                        ],
+                        "turnComplete": True,
+                    }
+                }
+            )
+            pc_res = await collect_live_turn(ws)
+            record(
+                "live_photo_client_content",
+                False,
+                "4729" in normalize_digits(pc_res["output"]),
+                f"out={pc_res['output'][:50]}",
+            )
+
+            # live_audio_in
+            pcm_speech = make_speech_pcm16_16k(4)
+            pcm_full = pcm_speech + (b"\x00" * (16000 * 2))  # + 1s silence
+            for off in range(0, len(pcm_full), 3200):
+                chunk = pcm_full[off : off + 3200]
+                if not chunk:
+                    continue
+                await ws.send_json(
+                    {
+                        "realtimeInput": {
+                            "audio": {
+                                "mimeType": "audio/pcm;rate=16000",
+                                "data": base64.b64encode(chunk).decode("ascii"),
+                            }
+                        }
+                    }
+                )
+                await asyncio.sleep(0.1)
+            a_res = await collect_live_turn(ws)
+            record(
+                "live_audio_in",
+                True,
+                bool(a_res["input"] and (a_res["output"] or a_res["audio_chunks"] > 0)),
+                f"in={a_res['input'][:25]}, out={a_res['output'][:35]}",
+            )
+
+            # live_barge_in
+            await ws.send_json({"realtimeInput": {"text": "请用大约二十秒介绍一下蒙娜丽莎。"}})
+            saw_audio = False
+            deadline = asyncio.get_event_loop().time() + 15.0
+            while asyncio.get_event_loop().time() < deadline:
+                m = await asyncio.wait_for(ws.receive(), timeout=10.0)
+                if m.type != WSMsgType.TEXT:
+                    continue
+                obj = json.loads(m.data)
+                sc = obj.get("serverContent") or {}
+                parts = (sc.get("modelTurn") or {}).get("parts") or []
+                if any(isinstance(p, dict) and p.get("inlineData") for p in parts):
+                    saw_audio = True
+                    break
+            loud = make_loud_tone_pcm16_16k(1.0, amp=0.4)
+            got_interrupted = False
+            if saw_audio:
+                for off in range(0, len(loud), 3200):
+                    await ws.send_json(
+                        {
+                            "realtimeInput": {
+                                "audio": {
+                                    "mimeType": "audio/pcm;rate=16000",
+                                    "data": base64.b64encode(loud[off : off + 3200]).decode("ascii"),
+                                }
+                            }
+                        }
+                    )
+                    await asyncio.sleep(0.1)
+                b_res = await collect_live_turn(ws, timeout_s=8.0)
+                got_interrupted = b_res["interrupted"]
+            record("live_barge_in", True, got_interrupted, f"sawAudio={saw_audio}, interrupted={got_interrupted}")
+
+            # live_context_update (informational)
+            await ws.send_json(
+                {
+                    "contextUpdate": {
+                        "systemInstruction": {"parts": [{"text": "当前展厅：奥赛博物馆 32 室（《林荫大道》）。"}]}
+                    }
+                }
+            )
+            await ws.send_json({"realtimeInput": {"text": "我现在在哪个展厅？"}})
+            cu_res = await collect_live_turn(ws)
+            record("live_context_update", False, bool(cu_res["output"]), f"out={cu_res['output'][:50]}")
+        except Exception as exc:
+            if not any(r["name"] == "live_setup" for r in results):
+                record("live_setup", True, False, str(exc))
+            else:
+                record("live_runtime", True, False, str(exc))
+        finally:
+            if ws is not None and not ws.closed:
+                await ws.close()
+
+    req_fail = sum(1 for r in results if r["required"] and not r["ok"])
+    return {
+        "baseUrl": base,
+        "requiredPass": sum(1 for r in results if r["required"] and r["ok"]),
+        "requiredFail": req_fail,
+        "results": results,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--key-file", default="")
+    ap.add_argument("--base-url", default=DEFAULT_BASE)
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+
+    key = ""
+    if args.key_file:
+        key = Path(args.key_file).read_text(encoding="utf-8").strip()
+    if not key:
+        key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        print("FAIL preflight Missing GEMINI_API_KEY or --key-file")
+        sys.exit(2)
+
+    report = asyncio.run(run_probe(args.base_url, key))
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if report["requiredFail"] > 0:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -453,6 +453,24 @@ test("V14 typed right after a finished reply: a trailing chunk still joins the o
   eq(env.view(), ["user:done:问题", "model:done:回答。", "user:done:追问", "model:done:追问的回答"]);
 });
 
+test("V14b typed follow-up before late punctuation: new model audio opens new reply within grace window", () => {
+  const env = makeEnv();
+  const t = env.tracker;
+  t.onInputDelta("问一");
+  t.onModelAudio();
+  t.onOutputDelta("答一");
+  t.onTurnComplete();
+  env.clock += 20;
+  t.noteUserTyped("问二");
+  env.clock += 130;
+  t.onOutputDelta("。");
+  env.clock += 220;
+  t.onModelAudio();
+  t.onOutputDelta("答二");
+  t.onTurnComplete();
+  eq(env.view(), ["user:done:问一", "model:done:答一。", "user:done:问二", "model:done:答二"]);
+});
+
 test("V15 late question transcript continues after the turn closed", () => {
   const env = makeEnv();
   const t = env.tracker;

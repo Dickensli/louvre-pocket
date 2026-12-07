@@ -35,6 +35,7 @@ export class OfflineAudioPlayer extends EventTarget {
     this.queueIdx = 0;
     this.speechGen = 0;
     this.activeBlobUrl = "";
+    this.onPlaybackStart = null;
 
     this.audioEl.addEventListener("ended", () => this.#finish());
     this.audioEl.addEventListener("error", () => {
@@ -90,6 +91,11 @@ export class OfflineAudioPlayer extends EventTarget {
 
   async playArtwork(art, tier = "full", lang = "zh") {
     this.stop();
+    try {
+      this.onPlaybackStart?.();
+    } catch (_err) {
+      // Ignore hook errors
+    }
     const myGen = ++this.speechGen;
     this.currentArtwork = art;
     this.currentSpeakText = "";
@@ -159,6 +165,11 @@ export class OfflineAudioPlayer extends EventTarget {
 
   async speakText(title, text, lang = "zh") {
     this.stop();
+    try {
+      this.onPlaybackStart?.();
+    } catch (_err) {
+      // Ignore hook errors
+    }
     const myGen = ++this.speechGen;
     const useLang = lang === "en" ? "en" : "zh";
     const cleanText = String(text || "").trim();

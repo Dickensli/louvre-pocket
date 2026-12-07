@@ -41,6 +41,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 BFF_AUTH_TOKEN = os.environ.get("BFF_AUTH_TOKEN", "").strip()
 SNAP_MODEL = os.environ.get("GEMINI_SNAP_MODEL", "gemini-4-hydrogen").strip()
 TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts").strip()
+ASR_MODEL = os.environ.get("GEMINI_ASR_MODEL", "gemini-3.5-transcribe").strip()
 PUBLIC_GEMINI_WS = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -229,6 +230,7 @@ async def handle_health(request: web.Request) -> web.Response:
         "liveReady": bool(GEMINI_API_KEY),
         "snapModel": SNAP_MODEL,
         "ttsModel": TTS_MODEL,
+        "asrModel": ASR_MODEL,
         "timestamp": int(time.time()),
     }
     return web.json_response(payload, headers=_cors_headers(request))
@@ -558,6 +560,96 @@ async def handle_voices(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "Upstream Voices API failed"}, status=502, headers=headers)
 
 
+async def handle_transcribe(request: web.Request) -> web.Response:
+    headers = _cors_headers(request)
+    csrf_err = _check_post_csrf(request, headers)
+    if csrf_err is not None:
+        return csrf_err
+    if not _is_authorized_http(request):
+        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401, headers=headers)
+    if not GEMINI_API_KEY:
+        return web.json_response(
+            {"ok": False, "error": "Server GEMINI_API_KEY is not configured"},
+            status=503,
+            headers=headers,
+        )
+    peer = request.remote or "127.0.0.1"
+    if not _check_rate_limit(peer, "transcribe", limit=20):
+        return web.json_response({"ok": False, "error": "Rate limit exceeded"}, status=429, headers=headers)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400, headers=headers)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "JSON body must be an object"}, status=400, headers=headers)
+
+    raw_audio = body.get("audioBase64")
+    if not isinstance(raw_audio, str) or not raw_audio.strip() or len(raw_audio) > 4_000_000:
+        return web.json_response(
+            {"ok": False, "error": "Field 'audioBase64' must be a non-empty string <= 4,000,000 chars"},
+            status=400,
+            headers=headers,
+        )
+    mime_type = str(body.get("mimeType") or "").strip().lower()
+    if mime_type != "audio/wav":
+        return web.json_response(
+            {"ok": False, "error": "Field 'mimeType' must be 'audio/wav'"},
+            status=400,
+            headers=headers,
+        )
+
+    model_id = ASR_MODEL if ASR_MODEL.startswith("models/") else f"models/{ASR_MODEL}"
+    upstream_body = {
+        "model": model_id,
+        "input": [{"type": "audio", "data": raw_audio.strip(), "mime_type": "audio/wav"}],
+        "store": False,
+    }
+
+    timeout = ClientTimeout(total=30)
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(
+                PUBLIC_GEMINI_INTERACTIONS,
+                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                json=upstream_body,
+            ) as resp:
+                if resp.status != 200:
+                    LOGGER.warning("Upstream /api/transcribe error status=%s", resp.status)
+                    return web.json_response(
+                        {"ok": False, "error": f"Upstream transcribe returned {resp.status}"},
+                        status=502,
+                        headers=headers,
+                    )
+                data = await resp.json()
+                if not isinstance(data, dict):
+                    return web.json_response(
+                        {"ok": False, "error": "Invalid upstream transcribe response"},
+                        status=502,
+                        headers=headers,
+                    )
+                steps = data.get("steps")
+                if not isinstance(steps, list):
+                    steps = []
+                parts = []
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    content = step.get("content")
+                    if not isinstance(content, list):
+                        continue
+                    for c in content:
+                        if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str):
+                            parts.append(c["text"])
+                text = "".join(parts).strip()
+                return web.json_response({"ok": True, "text": text}, headers=headers)
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "Upstream transcribe timed out"}, status=504, headers=headers)
+    except (ClientError, ValueError):
+        LOGGER.warning("Upstream /api/transcribe request failed")
+        return web.json_response({"ok": False, "error": "Upstream transcribe failed"}, status=502, headers=headers)
+
+
 async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
     # Enforce strict Origin allowlist (including same-origin custom loopback ports) to prevent CSWSH
     origin = request.headers.get("Origin", "").strip()
@@ -693,6 +785,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/health", handle_health)
     app.router.add_post("/api/snap", handle_snap)
     app.router.add_post("/api/tts", handle_tts)
+    app.router.add_post("/api/transcribe", handle_transcribe)
     app.router.add_post("/api/voices", handle_voices)
     app.router.add_get("/ws/live", handle_ws_live)
     app.router.add_get("/", handle_static)

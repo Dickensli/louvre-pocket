@@ -246,8 +246,14 @@ export class SelfTestSimulator {
       this.ctx.live.addEventListener("thinking_status", onThink);
       await this.ctx.sendLiveMessage({ text: fx.sampleQuestion });
       await waitUntil(
-        () => this.ctx.getArtworkChat(activeArt?.id).length >= chatBefore + 2,
-        3400
+        () => {
+          const list = this.ctx.getArtworkChat(activeArt?.id);
+          return (
+            list.length >= chatBefore + 2 &&
+            list.some((m) => m.role === "model" && m.status === "done" && (m.text || "").length > 10)
+          );
+        },
+        4000
       );
       this.ctx.live.removeEventListener("thinking_status", onThink);
       const chatList = this.ctx.getArtworkChat(activeArt?.id);

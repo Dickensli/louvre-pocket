@@ -248,7 +248,7 @@ async def test_bff_security():
         orig_key = bff_server.GEMINI_API_KEY
         bff_server.GEMINI_API_KEY = "dummy-test-key"
         try:
-            for ep in ("/api/snap", "/api/tts", "/api/voices"):
+            for ep in ("/api/snap", "/api/tts", "/api/transcribe", "/api/voices"):
                 r_arr = await client.post(ep, data="[]", headers={"Content-Type": "application/json"})
                 assert r_arr.status == 400, f"Expected 400 for list body on {ep}, got {r_arr.status}"
                 r_null = await client.post(ep, data="null", headers={"Content-Type": "application/json"})
@@ -325,6 +325,7 @@ async def test_bff_security():
                 for ep, raw_body in (
                     ("/api/snap", '{"prompt":"hi"}'),
                     ("/api/tts", '{"text":"hello"}'),
+                    ("/api/transcribe", '{"audioBase64":"dGVzdA==","mimeType":"audio/wav"}'),
                     ("/api/voices", '{"voice":{}}'),
                 ):
                     r_csrf = await client.post(
@@ -521,6 +522,28 @@ async def test_mock_bff_contract():
                     json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
                 ) as r_404:
                     assert r_404.status == 404
+
+                async with sess.post(
+                    f"{base}/api/transcribe",
+                    json={"audioBase64": "UklGRg==", "mimeType": "audio/wav"},
+                ) as r_tx:
+                    assert r_tx.status == 200
+                    d_tx = await r_tx.json()
+                    assert d_tx.get("ok") is True and d_tx.get("text")
+
+                probe_res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts" / "real_api_probe.py"),
+                        "--base-url",
+                        base,
+                    ],
+                    env={**os.environ, "GEMINI_API_KEY": "mock-key"},
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                assert probe_res.returncode == 0, f"real_api_probe against mock failed:\n{probe_res.stdout}\n{probe_res.stderr}"
         except ImportError:
             pass
     finally:
@@ -537,6 +560,7 @@ def test_frontend_regression_guards():
     storage_js = (ROOT / "src" / "engine" / "storage.js").read_text(encoding="utf-8")
     settings_js = (ROOT / "src" / "ui" / "settings-modal.js").read_text(encoding="utf-8")
     bidi_js = (ROOT / "src" / "engine" / "gemini-bidi.js").read_text(encoding="utf-8")
+    mic_js = (ROOT / "src" / "engine" / "mic.js").read_text(encoding="utf-8")
     snap_js = (ROOT / "src" / "engine" / "gemini-snap.js").read_text(encoding="utf-8")
     bff_py = (ROOT / "bff" / "server.py").read_text(encoding="utf-8")
     app_js = (ROOT / "src" / "app.js").read_text(encoding="utf-8")
@@ -547,7 +571,7 @@ def test_frontend_regression_guards():
     assert "export function sanitizeBffUrl" in storage_js and "new URL(" in storage_js
     assert "function isPlainObject(v)" in storage_js and "!Array.isArray(v)" in storage_js
     assert 'sanitizeBffUrl(rawBff, "")' in settings_js
-    assert "this.micStartPromise = null;" in bidi_js and "this.micStartPromise === startPromise" in bidi_js
+    assert "this.startPromise === startPromise" in mic_js and "this.gen += 1" in mic_js
     assert "this.setupCompleted = false;" in bidi_js and "if (code === 1000)" in bidi_js
     assert "maxOutputTokens: 4096" in snap_js and 'thinkingLevel: "low"' in snap_js
     assert '"maxOutputTokens": 4096' in bff_py

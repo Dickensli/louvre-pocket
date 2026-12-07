@@ -19,6 +19,7 @@ import { ConversationStore, LiveTurnTracker } from "./engine/conversation.js";
 import { GeminiBidiEngine } from "./engine/gemini-bidi.js";
 import { askSnapQuestion } from "./engine/gemini-snap.js";
 import { identifyArtworkLocally } from "./engine/local-vision.js";
+import { MicManager } from "./engine/mic.js";
 import { PositioningEngine } from "./engine/positioning.js";
 import {
   getApiKeyInMemory,
@@ -62,7 +63,11 @@ class MuseumApp {
       () => hasApiKeyInMemory(),
       () => getApiKeyInMemory()
     );
-    this.live = new GeminiBidiEngine(() => this.prefs, this.connectivity);
+    this.mic = new MicManager(() => this.prefs);
+    this.live = new GeminiBidiEngine(() => this.prefs, this.connectivity, this.mic);
+    this.audioPlayer.onPlaybackStart = () => {
+      if (!this.live.isConnected()) this.mic.hardStop();
+    };
     this.conversation = new ConversationStore({
       getJournal: () => this.journal,
       persist: () => this.#saveActiveJournal(),
@@ -70,10 +75,7 @@ class MuseumApp {
     this.liveTracker = new LiveTurnTracker({
       store: this.conversation,
       getContext: () => this.#captureLiveTurnContext(),
-      isModelAudioPlaying: () =>
-        typeof this.live.isModelAudioPlaying === "function"
-          ? this.live.isModelAudioPlaying()
-          : Boolean(this.live.activeSources?.size),
+      isModelAudioPlaying: () => this.live.isModelAudioPlaying(),
       onModelMessageDone: (info) => {
         if (info.ctx.museumId && info.ctx.museumId !== (this.museum?.id || "")) return;
         this.#logQa(
@@ -528,10 +530,6 @@ class MuseumApp {
         }
         return;
       }
-      if (ev.detail.state === "connected" && typeof this.live.seedHistory !== "function") {
-        if (!this.live.resumptionHandle) this.liveTracker.resetSeen();
-        this.#seedLiveHistory();
-      }
       if (this.walkStage?.liveActive && ev.detail.message) {
         this.walkStage.setLiveStatus(ev.detail.message);
       }
@@ -559,10 +557,6 @@ class MuseumApp {
       this.liveTracker.onInputDelta(ev.detail?.delta);
     });
 
-    this.live.addEventListener("user_transcript", (ev) => {
-      this.liveTracker.onInputDelta(ev.detail?.delta);
-    });
-
     this.live.addEventListener("model_audio", () => {
       if (this.audioPlayer.playing || this.audioPlayer.paused || this.audioPlayer.loading) {
         this.audioPlayer.stop();
@@ -577,26 +571,11 @@ class MuseumApp {
       this.liveTracker.onOutputDelta(ev.detail?.delta);
     });
 
-    this.live.addEventListener("model_transcript", (ev) => {
-      if (this.audioPlayer.playing || this.audioPlayer.paused || this.audioPlayer.loading) {
-        this.audioPlayer.stop();
-      }
-      this.liveTracker.onOutputDelta(ev.detail?.delta);
-    });
-
     this.live.addEventListener("turn_complete", (ev) => {
       this.liveTracker.onTurnComplete({ thinking: Boolean(ev.detail?.thinking) });
     });
 
-    this.live.addEventListener("turn_done", (ev) => {
-      this.liveTracker.onTurnComplete({ thinking: Boolean(ev.detail?.inProgress) });
-    });
-
     this.live.addEventListener("idle", () => {
-      this.liveTracker.onIdle();
-    });
-
-    this.live.addEventListener("turn_idle", () => {
       this.liveTracker.onIdle();
     });
 
@@ -873,11 +852,7 @@ class MuseumApp {
     const chatKey = this.walkStage.getActiveChatKey();
     const { turns, ids } = this.conversation.unseenForLive(chatKey, this.liveTracker.seenIds);
     if (turns.length) {
-      if (typeof this.live.seedHistory === "function") {
-        this.live.seedHistory(turns);
-      } else if (typeof this.live.seedConversationHistory === "function") {
-        this.live.seedConversationHistory(turns);
-      }
+      this.live.seedHistory(turns);
     }
     ids.forEach((id) => this.liveTracker.seenIds.add(id));
   }
@@ -891,10 +866,7 @@ class MuseumApp {
       thumb,
       photoBase64: photoB64,
     });
-    if (typeof this.live.sendText === "function") {
-      return photoB64 ? await this.live.sendPhoto(photoB64, q) : this.live.sendText(q);
-    }
-    return this.live.sendTextQuestion(q, photoB64);
+    return photoB64 ? await this.live.sendPhoto(photoB64, q) : this.live.sendText(q);
   }
 
   playArtwork(art, tier = "full", lang = null) {

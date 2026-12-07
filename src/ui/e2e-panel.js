@@ -7,8 +7,11 @@
  * - Groups: ?groups=text,asr,live (or all).
  */
 
-import { getDirectApiBase, setDirectApiBaseForTests } from "../engine/transport.js";
+import { rmsInt16 } from "../engine/echo-gate.js";
+import { transcribePcm16 } from "../engine/gemini-transcribe.js";
+import { synthesizeGeminiTts } from "../engine/gemini-tts.js";
 import { hasApiKeyInMemory, setApiKeyInMemory } from "../engine/storage.js";
+import { getDirectApiBase, setDirectApiBaseForTests } from "../engine/transport.js";
 import { APP_VERSION } from "../version.js";
 import { clear, el, showToast } from "./dom.js";
 
@@ -52,6 +55,16 @@ function base64ToBytes(b64) {
   return out;
 }
 
+function appendMockImageTag(b64, tag) {
+  if (!b64 || !tag) return b64;
+  const jpgBytes = base64ToBytes(b64);
+  const tagBytes = new TextEncoder().encode(`E2E:${tag}`);
+  const merged = new Uint8Array(jpgBytes.length + tagBytes.length);
+  merged.set(jpgBytes, 0);
+  merged.set(tagBytes, jpgBytes.length);
+  return bytesToBase64(merged);
+}
+
 function makeDigitPhotoBase64(digits, appendMockTag = false) {
   const canvas = document.createElement("canvas");
   canvas.width = 400;
@@ -69,12 +82,111 @@ function makeDigitPhotoBase64(digits, appendMockTag = false) {
   cctx.fillText(String(digits), 200, 155);
   const b64 = canvas.toDataURL("image/jpeg", 0.86).split(",")[1] || "";
   if (!appendMockTag || !b64) return b64;
-  const jpgBytes = base64ToBytes(b64);
-  const tagBytes = new TextEncoder().encode(`E2E:${digits}`);
-  const merged = new Uint8Array(jpgBytes.length + tagBytes.length);
-  merged.set(jpgBytes, 0);
-  merged.set(tagBytes, jpgBytes.length);
-  return bytesToBase64(merged);
+  return appendMockImageTag(b64, digits);
+}
+
+function float32ToInt16(f32) {
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, f32[i]));
+    out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+  return out;
+}
+
+function resample24kTo16kScaled(int16_24k, gain = 0.3) {
+  const outLen = Math.max(1, Math.floor((int16_24k.length * 16000) / 24000));
+  const out = new Int16Array(outLen);
+  const ratio = int16_24k.length / outLen;
+  for (let i = 0; i < outLen; i += 1) {
+    const pos = i * ratio;
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(int16_24k.length - 1, i0 + 1);
+    const frac = pos - i0;
+    const s = (int16_24k[i0] * (1 - frac) + int16_24k[i1] * frac) * gain;
+    out[i] = Math.max(-32768, Math.min(32767, Math.round(s)));
+  }
+  return out;
+}
+
+function scaleInt16(int16, factor) {
+  const out = new Int16Array(int16.length);
+  for (let i = 0; i < int16.length; i += 1) {
+    out[i] = Math.max(-32768, Math.min(32767, Math.round(int16[i] * factor)));
+  }
+  return out;
+}
+
+async function decodeAudioTo16kInt16(url, maxSec = 6) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`Audio fixture HTTP ${resp.status}`);
+  const arrBuf = await resp.arrayBuffer();
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const decCtx = new AudioCtx();
+  let decoded;
+  try {
+    decoded = await decCtx.decodeAudioData(arrBuf);
+  } finally {
+    decCtx.close().catch(() => {});
+  }
+  const dur = Math.min(decoded.duration || maxSec, maxSec);
+  const targetLen = Math.max(16000, Math.round(dur * 16000));
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const off = new OfflineCtx(1, targetLen, 16000);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start(0);
+  const rendered = await off.startRendering();
+  const int16 = float32ToInt16(rendered.getChannelData(0));
+  // Skip leading quiet frames so VAD triggers promptly in tests
+  let startOff = 0;
+  while (startOff + 1600 < int16.length && rmsInt16(int16.subarray(startOff, startOff + 1600)) < 0.025) {
+    startOff += 1600;
+  }
+  const trimmed = startOff < int16.length - 16000 ? int16.subarray(startOff) : int16;
+  const r = rmsInt16(trimmed);
+  if (r > 0 && r < 0.08) {
+    return scaleInt16(trimmed, Math.min(4, 0.12 / r));
+  }
+  return trimmed;
+}
+
+function createVirtualMicStream() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AudioCtx();
+  const dest = ctx.createMediaStreamDestination();
+  // Continuous 0-gain constant source keeps MediaStreamDestination pumping frames during silence
+  const silenceSrc = ctx.createConstantSource();
+  silenceSrc.offset.value = 0;
+  const silenceGain = ctx.createGain();
+  silenceGain.gain.value = 0;
+  silenceSrc.connect(silenceGain);
+  silenceGain.connect(dest);
+  silenceSrc.start();
+
+  return {
+    stream: dest.stream,
+    async playInt16(int16) {
+      if (ctx.state === "suspended") await ctx.resume();
+      const buf = ctx.createBuffer(1, int16.length, 16000);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < int16.length; i += 1) ch[i] = int16[i] / 32768;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(dest);
+      src.start();
+      return (int16.length / 16000) * 1000;
+    },
+    close() {
+      try {
+        silenceSrc.stop();
+      } catch (_e) {
+        // Ignore
+      }
+      ctx.close().catch(() => {});
+    },
+  };
 }
 
 const sleep = (ms) => new Promise((r) => window.setTimeout(r, ms));
@@ -166,6 +278,8 @@ export class E2EPanel {
     if (this.ctx.walkStage?.liveActive || this.ctx.live?.state !== "idle") {
       this.ctx.walkStage?.exitLiveMode();
     }
+    this.ctx.mic?.hardStop();
+    this.ctx.mic?.setStreamFactory(null);
     this.ctx.walkStage?.closeCameraInline();
     this.ctx.closeModal();
     if (this.snapshot.museumId && this.ctx.museum?.id !== this.snapshot.museumId) {
@@ -203,6 +317,15 @@ export class E2EPanel {
     }
   }
 
+  #sendViaUi(text) {
+    const inputEl = document.getElementById("unified-composer-input");
+    const sendBtn = document.getElementById("composer-send-btn");
+    if (!inputEl || !sendBtn) throw new Error("Composer DOM missing");
+    inputEl.value = text;
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    sendBtn.click();
+  }
+
   async run() {
     if (this.running) return;
     this.#captureSnapshotOnce();
@@ -225,6 +348,8 @@ export class E2EPanel {
         transportMode: "3p-direct",
         execMode: "api",
         offlineLock: false,
+        echoGate: true,
+        micWarmSeconds: 180,
       });
 
       const fx = this.ctx.museum?.simFixtures || {};
@@ -241,14 +366,37 @@ export class E2EPanel {
       const firstChatKey = this.ctx.walkStage.getActiveChatKey();
       this.ctx.conversation.clear(firstChatKey);
 
+      let speech16k = null;
+      if (this.groups.has("asr") || this.groups.has("live")) {
+        const audioUrl =
+          firstArt?.audioUrl ||
+          this.ctx.catalog.masterpieces.find((m) => m.audioUrl)?.audioUrl ||
+          "./museums/louvre/audio/010062370.mp3";
+        speech16k = await decodeAudioTo16kInt16(audioUrl, 8);
+      }
+
       if (this.groups.has("text")) {
         await this.#runTextGroup(firstArt, firstChatKey);
       }
       if (this.groups.has("asr")) {
-        this.#record("ASR", "语音转写组", "skip", 0, "Wave B 待实现");
+        await this.#runAsrGroup(firstChatKey, speech16k);
       }
       if (this.groups.has("live")) {
-        this.#record("LIVE", "Live 对话组", "skip", 0, "Wave B 待实现");
+        if (!this.groups.has("text")) {
+          this.ctx.conversation.append(firstChatKey, {
+            role: "user",
+            text: "请记住暗号是蓝孔雀，只需回复“记住了”。",
+            source: "text",
+            status: "done",
+          });
+          this.ctx.conversation.append(firstChatKey, {
+            role: "model",
+            text: "记住了。",
+            source: "text",
+            status: "done",
+          });
+        }
+        await this.#runLiveGroup(firstChatKey, speech16k);
       }
     } catch (err) {
       this.#record("SUITE", "测试框架异常", "fail", 0, err?.message || String(err));
@@ -268,21 +416,12 @@ export class E2EPanel {
   }
 
   async #runTextGroup(firstArt, firstChatKey) {
-    const sendViaUi = (text) => {
-      const inputEl = document.getElementById("unified-composer-input");
-      const sendBtn = document.getElementById("composer-send-btn");
-      if (!inputEl || !sendBtn) throw new Error("Composer DOM missing");
-      inputEl.value = text;
-      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-      sendBtn.click();
-    };
-
     const inputBefore = document.getElementById("unified-composer-input");
     let draftSurvivedDuringPending = false;
 
     await this.#runCase("T1", "打字提问即时上屏与回复", 60000, async () => {
       const baseLen = this.ctx.conversation.list(firstChatKey).length;
-      sendViaUi("请用一两句话介绍一下眼前这件作品。");
+      this.#sendViaUi("请用一两句话介绍一下眼前这件作品。");
 
       const bothPending = await waitUntil(() => {
         const list = this.ctx.conversation.list(firstChatKey);
@@ -300,7 +439,6 @@ export class E2EPanel {
         throw new Error("未在 300ms 内出现 user(done) + model(pending) 气泡");
       }
 
-      // Type a draft while model reply is pending (verified in T6 as well)
       const inp = document.getElementById("unified-composer-input");
       inp.value = "__DRAFT_KEEP__";
       inp.dispatchEvent(new Event("input", { bubbles: true }));
@@ -314,12 +452,14 @@ export class E2EPanel {
         throw new Error(`回复过短: ${doneMsg.text}`);
       }
       draftSurvivedDuringPending = document.getElementById("unified-composer-input")?.value === "__DRAFT_KEEP__";
+      inp.value = "";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
       return `len=${doneMsg.text.trim().length}, draftKept=${draftSurvivedDuringPending}, api=${getDirectApiBase()}`;
     });
 
     await this.#runCase("T2", "多轮上下文暗号记忆", 60000, async () => {
       const lenBefore1 = this.ctx.conversation.list(firstChatKey).length;
-      sendViaUi("请记住暗号是蓝孔雀，只需回复“记住了”。");
+      this.#sendViaUi("请记住暗号是蓝孔雀，只需回复“记住了”。");
       const m1 = await waitUntil(() => {
         const list = this.ctx.conversation.list(firstChatKey);
         const tail = list[list.length - 1];
@@ -330,7 +470,7 @@ export class E2EPanel {
       if (!m1) throw new Error("设置暗号未完成");
 
       const lenBefore2 = this.ctx.conversation.list(firstChatKey).length;
-      sendViaUi("我刚才让你记住的暗号是什么？");
+      this.#sendViaUi("我刚才让你记住的暗号是什么？");
       const m2 = await waitUntil(() => {
         const list = this.ctx.conversation.list(firstChatKey);
         const tail = list[list.length - 1];
@@ -349,7 +489,7 @@ export class E2EPanel {
       const photoB64 = makeDigitPhotoBase64("4729", this.isMock);
       this.ctx.walkStage.attachPhoto(photoB64);
       const lenBefore = this.ctx.conversation.list(firstChatKey).length;
-      sendViaUi("这张图里的四位数字是多少？只回答数字。");
+      this.#sendViaUi("这张图里的四位数字是多少？只回答数字。");
 
       const pair = await waitUntil(() => {
         const list = this.ctx.conversation.list(firstChatKey);
@@ -380,7 +520,7 @@ export class E2EPanel {
       let errMsg = null;
       try {
         const lenBefore = this.ctx.conversation.list(firstChatKey).length;
-        sendViaUi("触发 404 错误后重试");
+        this.#sendViaUi("触发 404 错误后重试");
         errMsg = await waitUntil(() => {
           const list = this.ctx.conversation.list(firstChatKey);
           const tail = list[list.length - 1];
@@ -445,6 +585,416 @@ export class E2EPanel {
         throw new Error("请求 pending 期间输入的草稿被清空");
       }
       return "sameNode=true, draftSurvived=true";
+    });
+  }
+
+  async #runAsrGroup(firstChatKey, speech16k) {
+    await this.#runCase("A1", "语音片段直接转写 (transcribePcm16)", 60000, async () => {
+      const clip = speech16k.subarray(0, Math.min(speech16k.length, 5 * 16000));
+      const res = await transcribePcm16({ prefs: this.ctx.getPrefs(), int16: clip });
+      if (!res.ok || !String(res.text || "").trim()) {
+        throw new Error(res.error || "转写结果为空");
+      }
+      return `text=${res.text.slice(0, 48)}`;
+    });
+
+    await this.#runCase("A2", "🎤 语音转文字 → 打字发送 → 再次语音回归", 60000, async () => {
+      if (this.ctx.walkStage.liveActive || this.ctx.live.isConnected()) {
+        this.ctx.walkStage.exitLiveMode();
+      }
+      const inputEl = document.getElementById("unified-composer-input");
+      const asrBtn = document.getElementById("composer-asr-btn");
+      if (!inputEl || !asrBtn) throw new Error("ASR composer DOM missing");
+      inputEl.value = "";
+      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+
+      const vmic = createVirtualMicStream();
+      this.ctx.mic.hardStop();
+      this.ctx.mic.setStreamFactory(async () => vmic.stream);
+      try {
+        const clip4s = speech16k.subarray(0, Math.min(speech16k.length, 4 * 16000));
+
+        // First voice note
+        asrBtn.click();
+        await waitUntil(() => this.ctx.walkStage.asrListening, 5000, 30);
+        await vmic.playInt16(clip4s);
+        const firstDone = await waitUntil(
+          () => !this.ctx.walkStage.asrListening && !this.ctx.walkStage.voiceNoteTranscribing && inputEl.value.trim().length > 0,
+          30000,
+          60
+        );
+        if (!firstDone) {
+          throw new Error(`第一次语音输入未生成文字 (val=${inputEl.value!=""})`);
+        }
+        const firstText = inputEl.value.trim();
+
+        // Send typed message, wait for model reply
+        const lenBefore = this.ctx.conversation.list(firstChatKey).length;
+        this.#sendViaUi(`${firstText}`);
+        const replied = await waitUntil(() => {
+          const list = this.ctx.conversation.list(firstChatKey);
+          const tail = list[list.length - 1];
+          return list.length >= lenBefore + 2 && tail?.role === "model" && tail?.status === "done"
+            ? tail
+            : null;
+        }, 60000, 60);
+        if (!replied) throw new Error("打字发送未收到回复");
+
+        // Second voice note (regression for "打字后语音失效")
+        asrBtn.click();
+        await waitUntil(() => this.ctx.walkStage.asrListening, 5000, 30);
+        await vmic.playInt16(clip4s);
+        const secondDone = await waitUntil(
+          () => !this.ctx.walkStage.asrListening && !this.ctx.walkStage.voiceNoteTranscribing && inputEl.value.trim().length > 0,
+          30000,
+          60
+        );
+        if (!secondDone) {
+          throw new Error("发送文字后第二次语音输入失效");
+        }
+        const secondText = inputEl.value.trim();
+        inputEl.value = "";
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        return `asr1=${firstText.slice(0, 20)}, asr2=${secondText.slice(0, 20)}`;
+      } finally {
+        this.ctx.mic.hardStop();
+        this.ctx.mic.setStreamFactory(null);
+        vmic.close();
+      }
+    });
+  }
+
+  async #runLiveGroup(firstChatKey, speech16k) {
+    await this.#runCase("V1", "进入 Live 并承接此前打字暗号记忆", 60000, async () => {
+      const ok = await this.ctx.walkStage.enterLiveMode({ skipMic: true });
+      if (!ok || !this.ctx.live.isConnected()) {
+        throw new Error("未能进入 Live 会话");
+      }
+      await sleep(120);
+      const lenBefore = this.ctx.conversation.list(firstChatKey).length;
+      this.#sendViaUi("我刚才让你记住的暗号是什么？");
+
+      const pair = await waitUntil(() => {
+        const list = this.ctx.conversation.list(firstChatKey);
+        if (list.length < lenBefore + 2) return null;
+        const u = list[list.length - 2];
+        const m = list[list.length - 1];
+        if (u.source === "live" && m.source === "live" && m.status === "done") return { u, m };
+        return null;
+      }, 60000, 60);
+      if (!pair) throw new Error("Live 未产生 user+model 记录");
+      if (!pair.m.text.includes("蓝孔雀")) {
+        throw new Error(`Live 未承接文本暗号: ${pair.m.text}`);
+      }
+      return `reply=${pair.m.text.slice(0, 50)}`;
+    });
+
+    await this.#runCase("V2", "Live 语音注入 (PCM16 + 静音触发回答)", 60000, async () => {
+      let pcm = speech16k.subarray(0, Math.min(speech16k.length, 4 * 16000));
+      if (!this.isMock) {
+        try {
+          const tts = await synthesizeGeminiTts({
+            prefs: this.ctx.getPrefs(),
+            text: "这幅画是谁画的？",
+            lang: "zh",
+          });
+          if (tts.ok && tts.blobUrl) {
+            try {
+              pcm = await decodeAudioTo16kInt16(tts.blobUrl, 5);
+            } finally {
+              URL.revokeObjectURL(tts.blobUrl);
+            }
+          }
+        } catch (_e) {
+          // Fall back to prebuilt speech fixture
+        }
+      }
+
+      const lenBefore = this.ctx.conversation.list(firstChatKey).length;
+      const silence = new Int16Array(Math.round(1.5 * 16000));
+      const full = new Int16Array(pcm.length + silence.length);
+      full.set(pcm, 0);
+      full.set(silence, pcm.length);
+
+      for (let off = 0; off < full.length; off += 1600) {
+        const chunk = full.subarray(off, Math.min(full.length, off + 1600));
+        if (chunk.length === 1600) {
+          this.ctx.live.injectMicPcm16(chunk);
+        }
+        await sleep(100);
+      }
+
+      const pair = await waitUntil(() => {
+        const list = this.ctx.conversation.list(firstChatKey);
+        const recent = list.slice(lenBefore);
+        const u = recent.find((m) => m.role === "user" && m.source === "live" && m.text.trim().length > 0);
+        const m = recent.find((x) => x.role === "model" && x.source === "live" && (x.status === "done" || x.status === "interrupted") && x.text.trim().length > 0);
+        return u && m ? { u, m } : null;
+      }, 60000, 80);
+      if (!pair) throw new Error("Live 语音注入后未得到用户转写与模型回复");
+      return `in=${pair.u.text.slice(0, 20)} -> out=${pair.m.text.slice(0, 32)}`;
+    });
+
+    await this.#runCase("V3", "Live 中附图提问与缩略图上屏", 60000, async () => {
+      const photoB64 = makeDigitPhotoBase64("4729", this.isMock);
+      this.ctx.walkStage.attachPhoto(photoB64);
+      const lenBefore = this.ctx.conversation.list(firstChatKey).length;
+      this.#sendViaUi("这张图里的四位数字是多少？只回答数字。");
+
+      const pair = await waitUntil(() => {
+        const list = this.ctx.conversation.list(firstChatKey);
+        if (list.length < lenBefore + 2) return null;
+        const u = list[list.length - 2];
+        const m = list[list.length - 1];
+        if (u.role === "user" && m.role === "model" && m.status === "done") return { u, m };
+        return null;
+      }, 60000, 60);
+      if (!pair) {
+        const tail = this.ctx.conversation.list(firstChatKey).slice(-3).map((x) => `${x.role}:${x.source}:${x.status}:${x.text.slice(0, 25)}`);
+        throw new Error(`Live 附图提问未完成 (len=${lenBefore}->${this.ctx.conversation.list(firstChatKey).length}, live=${this.ctx.live.state}, tail=${JSON.stringify(tail)})`);
+      }
+      if (!normalizeDigits(pair.m.text).includes("4729")) {
+        throw new Error(`Live 未识别 4729: ${pair.m.text}`);
+      }
+      const thumbEl = document.querySelector(
+        `[data-msg-id="${CSS.escape(pair.u.id)}"] img.chat-thumb`
+      );
+      if (!thumbEl || !(thumbEl.getAttribute("src") || "").startsWith("data:image/jpeg")) {
+        throw new Error("Live 附图用户气泡缺少缩略图");
+      }
+      return `reply=${pair.m.text.slice(0, 40)}`;
+    });
+
+    await this.#runCase("V4", "Live 实时 1fps 视频流识别画面数字", 60000, async () => {
+      const origSendVideo = this.ctx.live.sendVideoFrame.bind(this.ctx.live);
+      let framesSent = 0;
+      this.ctx.live.sendVideoFrame = (b64, opts) => {
+        const payload = this.isMock ? appendMockImageTag(b64, "8315") : b64;
+        const ok = origSendVideo(payload, opts);
+        if (ok) framesSent += 1;
+        return ok;
+      };
+      try {
+        const camOk = await this.ctx.walkStage.openCameraInline({ synthetic: true, label: "8315" });
+        if (!camOk) throw new Error("无法启动内联虚拟摄像头");
+        const gotFrames = await waitUntil(() => framesSent >= 3, 10000, 100);
+        if (!gotFrames) throw new Error(`1fps 帧数不足 (${framesSent})`);
+
+        const lenBefore = this.ctx.conversation.list(firstChatKey).length;
+        this.#sendViaUi("现在镜头画面里的四位数字是多少？只回答数字。");
+        const modelMsg = await waitUntil(() => {
+          const list = this.ctx.conversation.list(firstChatKey);
+          const tail = list[list.length - 1];
+          return list.length >= lenBefore + 2 && tail?.role === "model" && tail?.status === "done"
+            ? tail
+            : null;
+        }, 60000, 60);
+        if (!modelMsg) {
+          const tail = this.ctx.conversation.list(firstChatKey).slice(-3).map((x) => `${x.role}:${x.source}:${x.status}:${x.text.slice(0, 25)}`);
+          throw new Error(`镜头提问未完成 (frames=${framesSent}, len=${lenBefore}->${this.ctx.conversation.list(firstChatKey).length}, live=${this.ctx.live.state}, tail=${JSON.stringify(tail)})`);
+        }
+        if (!normalizeDigits(modelMsg.text).includes("8315")) {
+          throw new Error(`未识别视频帧 8315: ${modelMsg.text}`);
+        }
+        return `frames=${framesSent}, reply=${modelMsg.text.slice(0, 40)}`;
+      } finally {
+        this.ctx.live.sendVideoFrame = origSendVideo;
+        this.ctx.walkStage.closeCameraInline();
+      }
+    });
+
+    await this.#runCase("V5", "外放回声保护防自打断 + 真人打断", 90000, async () => {
+      let interruptedCount = 0;
+      const echoQueue = [];
+      const onInterrupted = () => {
+        interruptedCount += 1;
+      };
+      this.ctx.live.addEventListener("interrupted", onInterrupted);
+      this.ctx.live.setPlaybackTap((int16_24k) => {
+        const resampled = resample24kTo16kScaled(int16_24k, 0.3);
+        for (let off = 0; off < resampled.length; off += 1600) {
+          const slice = resampled.subarray(off, Math.min(resampled.length, off + 1600));
+          if (slice.length >= 800) {
+            const padded = new Int16Array(1600);
+            padded.set(slice, 0);
+            echoQueue.push(padded);
+          }
+        }
+      });
+
+      const makeFallbackEchoChunk = () => {
+        const c = new Int16Array(1600);
+        for (let i = 0; i < 1600; i += 1) {
+          c[i] = Math.round(0.045 * 32767 * Math.sin((2 * Math.PI * 528 * i) / 16000));
+        }
+        return c;
+      };
+
+      try {
+        this.ctx.updatePrefs({ echoGate: true });
+        const lenBefore = this.ctx.conversation.list(firstChatKey).length;
+        this.#sendViaUi("请用大约二十秒介绍一下这件作品。");
+
+        const audioStarted = await waitUntil(
+          () => echoQueue.length > 0 && this.ctx.live.isModelAudioPlaying(),
+          20000,
+          40
+        );
+        if (!audioStarted) throw new Error("未等到模型音频开始播放");
+
+        const intBefore = interruptedCount;
+        // Feed 3s of model's own audio back into mic -> EchoGate must suppress self-barge-in
+        for (let i = 0; i < 30; i += 1) {
+          const chunk = echoQueue.shift() || makeFallbackEchoChunk();
+          this.ctx.live.injectMicPcm16(chunk);
+          await sleep(100);
+          if (interruptedCount > intBefore) {
+            throw new Error(`回声保护开启时在第 ${i + 1} 块发生误打断`);
+          }
+        }
+
+        // Now inject loud human speech to trigger genuine barge-in
+        const baseRms = Math.max(0.02, rmsInt16(speech16k.subarray(0, 16000)));
+        const loudFactor = Math.min(6, 0.35 / baseRms);
+        const loudPcm = scaleInt16(speech16k.subarray(0, 2 * 16000), loudFactor);
+        for (let off = 0; off + 1600 <= loudPcm.length; off += 1600) {
+          if (interruptedCount > intBefore) break;
+          this.ctx.live.injectMicPcm16(loudPcm.subarray(off, off + 1600));
+          await sleep(100);
+        }
+
+        const bargedMsg = await waitUntil(() => {
+          if (interruptedCount <= intBefore) return null;
+          const list = this.ctx.conversation.list(firstChatKey);
+          return list
+            .slice(lenBefore)
+            .find((m) => m.role === "model" && m.status === "interrupted" && m.text.trim().length > 0) || null;
+        }, 5000, 50);
+        if (!bargedMsg) {
+          throw new Error("大声说话打断后 5s 内未收到 interrupted 状态或文本为空");
+        }
+
+        // Mock control test: with echoGate=false, the same feedback DOES interrupt
+        let controlInterrupted = false;
+        if (this.isMock) {
+          await sleep(250);
+          this.ctx.updatePrefs({ echoGate: false });
+          echoQueue.length = 0;
+          const ctrlIntBefore = interruptedCount;
+          this.#sendViaUi("请用大约二十秒介绍一下这件作品。");
+          await waitUntil(() => echoQueue.length > 0 && this.ctx.live.isModelAudioPlaying(), 10000, 40);
+          for (let i = 0; i < 20; i += 1) {
+            if (interruptedCount > ctrlIntBefore) break;
+            const chunk = echoQueue.shift() || makeFallbackEchoChunk();
+            this.ctx.live.injectMicPcm16(chunk);
+            await sleep(100);
+          }
+          controlInterrupted = await waitUntil(() => interruptedCount > ctrlIntBefore, 3000, 50);
+          if (!controlInterrupted) {
+            throw new Error("对照实验 echoGate=false 未触发自打断");
+          }
+        }
+        return `protected=true, bargedLen=${bargedMsg.text.length}, mockControl=${controlInterrupted}`;
+      } finally {
+        this.ctx.live.removeEventListener("interrupted", onInterrupted);
+        this.ctx.live.setPlaybackTap(null);
+        this.ctx.updatePrefs({ echoGate: true });
+      }
+    });
+
+    await this.#runCase("V6", "退出 Live 保留历史并可继续打字追问", 60000, async () => {
+      this.ctx.walkStage.exitLiveMode();
+      await sleep(80);
+      const listAfterExit = this.ctx.conversation.list(firstChatKey);
+      const stuckStreaming = listAfterExit.find((m) => m.status === "streaming");
+      if (stuckStreaming) {
+        throw new Error(`退出 Live 后仍有消息停留在 streaming: ${stuckStreaming.id}`);
+      }
+
+      const lenBefore = listAfterExit.length;
+      this.#sendViaUi("我在语音对话里发给你的图片上的四位数字是多少？只回答数字。");
+      const modelMsg = await waitUntil(() => {
+        const list = this.ctx.conversation.list(firstChatKey);
+        const tail = list[list.length - 1];
+        return list.length >= lenBefore + 2 && tail?.role === "model" && tail?.status === "done"
+          ? tail
+          : null;
+      }, 60000, 60);
+      if (!modelMsg) throw new Error("退出 Live 后打字追问未完成");
+      if (!normalizeDigits(modelMsg.text).includes("4729")) {
+        throw new Error(`Live → Text 未记住图片数字 4729: ${modelMsg.text}`);
+      }
+      return `reply=${modelMsg.text.slice(0, 40)}`;
+    });
+
+    await this.#runCase("V7", "热麦克风复用（退出再进 Live 仅授权一次）", 60000, async () => {
+      this.ctx.updatePrefs({ micWarmSeconds: 180 });
+      this.ctx.walkStage.exitLiveMode();
+      this.ctx.mic.hardStop();
+
+      const vmic = createVirtualMicStream();
+      let factoryCalls = 0;
+      this.ctx.mic.setStreamFactory(async () => {
+        factoryCalls += 1;
+        return vmic.stream;
+      });
+
+      try {
+        const ok1 = await this.ctx.walkStage.enterLiveMode();
+        if (!ok1 || !this.ctx.live.micOpen || factoryCalls !== 1) {
+          throw new Error(`第一次进 Live 失败 (ok=${ok1}, micOpen=${this.ctx.live.micOpen}, calls=${factoryCalls})`);
+        }
+        this.ctx.walkStage.exitLiveMode();
+        if (!this.ctx.mic.isWarm) {
+          throw new Error("退出 Live 后麦克风未保持热备状态");
+        }
+        const ok2 = await this.ctx.walkStage.enterLiveMode();
+        if (!ok2 || !this.ctx.live.micOpen || factoryCalls !== 1) {
+          throw new Error(`第二次进 Live 重复申请了麦克风 (ok=${ok2}, calls=${factoryCalls})`);
+        }
+        return `factoryCalls=${factoryCalls}, isWarm=${this.ctx.mic.isWarm}`;
+      } finally {
+        this.ctx.walkStage.exitLiveMode();
+        this.ctx.mic.hardStop();
+        this.ctx.mic.setStreamFactory(null);
+        vmic.close();
+      }
+    });
+
+    await this.#runCase("V8", "回复中途退出 Live 保留已说字幕并标为已打断", 60000, async () => {
+      const ok = await this.ctx.walkStage.enterLiveMode({ skipMic: true });
+      if (!ok) throw new Error("未能进入 Live");
+      try {
+        const lenBefore = this.ctx.conversation.list(firstChatKey).length;
+        this.#sendViaUi("请用大约二十秒介绍一下这件作品。");
+
+        const streamingMsg = await waitUntil(() => {
+          const list = this.ctx.conversation.list(firstChatKey);
+          const tail = list[list.length - 1];
+          return (
+            list.length >= lenBefore + 2 &&
+            tail?.role === "model" &&
+            tail?.status === "streaming" &&
+            tail.text.trim().length > 0 &&
+            this.ctx.live.isModelAudioPlaying()
+          )
+            ? tail
+            : null;
+        }, 20000, 40);
+        if (!streamingMsg) throw new Error("未在回答中途捕获到 streaming 字幕");
+
+        this.ctx.walkStage.exitLiveMode();
+        await sleep(60);
+        const settled = this.ctx.conversation.get(firstChatKey, streamingMsg.id);
+        if (!settled || settled.status !== "interrupted" || !settled.text.trim()) {
+          throw new Error(`退出后状态不正确: status=${settled?.status}, text=${settled?.text}`);
+        }
+        return `status=${settled.status}, len=${settled.text.length}`;
+      } finally {
+        if (this.ctx.walkStage.liveActive || this.ctx.live.isConnected()) {
+          this.ctx.walkStage.exitLiveMode();
+        }
+      }
     });
   }
 

@@ -7,6 +7,7 @@
  */
 
 import { createReplicatedVoice, WavMicRecorder } from "../engine/gemini-tts.js";
+import { APP_VERSION } from "../version.js";
 import {
   clearAllSessionData,
   clearRuntimeSecrets,
@@ -270,6 +271,22 @@ export function openSettingsModal(modalRoot, ctx) {
       style: { marginRight: "8px" },
     });
 
+    const echoGateChk = el("input", {
+      id: "set-echo-gate",
+      name: "echoGate",
+      type: "checkbox",
+      checked: prefs.echoGate !== false,
+      style: { marginRight: "8px" },
+    });
+
+    const micWarmChk = el("input", {
+      id: "set-mic-warm",
+      name: "micWarmSeconds",
+      type: "checkbox",
+      checked: Number(prefs.micWarmSeconds ?? 180) > 0,
+      style: { marginRight: "8px" },
+    });
+
     const apiKeyGroup = el("div", { class: "field-group" }, [
       el("label", { class: "field-label", for: "set-api-key", text: "个人 Gemini API Key（仅存 RAM 内存）" }),
       apiKeyInput,
@@ -338,7 +355,12 @@ export function openSettingsModal(modalRoot, ctx) {
         gpsAutoSuggest: gpsSuggestChk.checked,
         offlineLock: offlineLockChk.checked,
         execMode: offlineLockChk.checked ? "local" : "api",
+        echoGate: echoGateChk.checked,
+        micWarmSeconds: micWarmChk.checked ? 180 : 0,
       });
+      if (!micWarmChk.checked && ctx.mic && !ctx.live?.isConnected()) {
+        ctx.mic.hardStop();
+      }
       if (
         offlineLockChk.checked ||
         prevPrefs.transportMode !== modeSelect.value ||
@@ -510,6 +532,18 @@ export function openSettingsModal(modalRoot, ctx) {
           `开启「纯离线省电锁」（不连网，仅用本地 ${ctx.catalog.masterpieces.length} 篇双语故事 + 离线 MP3 + 平面图）`,
         ]),
       ]),
+      el("div", { class: "field-group" }, [
+        el("label", { for: "set-echo-gate", style: { display: "flex", alignItems: "center", fontSize: "13.5px", cursor: "pointer" } }, [
+          echoGateChk,
+          "外放回声保护（防止 AI 被自己的声音打断）",
+        ]),
+      ]),
+      el("div", { class: "field-group" }, [
+        el("label", { for: "set-mic-warm", style: { display: "flex", alignItems: "center", fontSize: "13.5px", cursor: "pointer" } }, [
+          micWarmChk,
+          "退出 Live 后保留麦克风 3 分钟（减少 iPhone 反复弹授权）",
+        ]),
+      ]),
       el("div", { class: "card", style: { marginTop: "8px", marginBottom: "0" } }, [
         el("div", { class: "section-eyebrow", text: "出发前离线自检（酒店 Wi-Fi 下点一遍）" }),
         packStatusEl,
@@ -522,6 +556,11 @@ export function openSettingsModal(modalRoot, ctx) {
           el("button", { class: "pill-btn pill-btn-sm pill-btn-ghost", type: "button", onClick: prefetchThumbs }, [`🖼️ 缓存 ${ctx.catalog.masterpieces.length} 张缩略图`]),
         ]),
       ]),
+      el("div", {
+        class: "field-hint",
+        style: { marginTop: "10px", textAlign: "center" },
+        text: `版本 ${APP_VERSION}`,
+      }),
     ]);
 
     const footer = el("div", { class: "modal-footer" }, [
