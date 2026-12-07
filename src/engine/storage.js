@@ -20,13 +20,15 @@ let memApiKey = "";
 let memProxyToken = "";
 
 const DEFAULT_PREFS = {
+  prefsVersion: 2,
   activeMuseumId: "louvre",
   transportMode: "3p-direct", // "3p-direct" | "3p-bff"
   bffUrl: "http://127.0.0.1:8787",
   modelName: "models/gemini-4-live",
-  thinkingLevel: "LOW", // "MINIMAL" | "LOW" | "MEDIUM" | "HIGH"
+  thinkingLevel: "MINIMAL", // "MINIMAL" | "LOW" | "MEDIUM" | "HIGH"
   snapModelName: "gemini-4-hydrogen",
   ttsModelName: "gemini-3.8-flash-tts",
+  asrModelName: "gemini-3.5-transcribe",
   voiceName: "Leda", // Warm CJK + English bilingual prebuilt voice
   customVoiceId: "", // Optional Gemini 3.8 TTS replicated/designed voice ID (voice_... or voicekey_...)
   useCustomVoiceInLive: false, // Live API custom voice requires Paid Tier 3; prebuilt voices work on Tier 1+
@@ -35,6 +37,8 @@ const DEFAULT_PREFS = {
   preferGeminiTtsOnline: true,
   speechRate: 1.0,
   earbudContinuous: true, // Hands-free continuous conversation once Live mode is toggled on
+  echoGate: true,
+  micWarmSeconds: 180,
   noPhotoLock: false,
   offlineLock: false,
   gpsAutoSuggest: false,
@@ -131,8 +135,12 @@ export function loadPrefs() {
     if (merged.snapModelName === "gemini-2.5-flash") {
       merged.snapModelName = DEFAULT_PREFS.snapModelName;
     }
+    if (!(Number(parsed.prefsVersion) >= 2)) {
+      merged.thinkingLevel = "MINIMAL";
+      merged.prefsVersion = 2;
+    }
     if (!["MINIMAL", "LOW", "MEDIUM", "HIGH"].includes(merged.thinkingLevel)) {
-      merged.thinkingLevel = "LOW";
+      merged.thinkingLevel = "MINIMAL";
     }
     if (!["zh", "en", "bi"].includes(merged.langMode)) {
       merged.langMode = "zh";
@@ -264,10 +272,10 @@ export function saveMuseumJournal(museumId, journal) {
       artworkChats: sanitizedChats,
     };
     window.localStorage.setItem(JOURNALS_KEY, JSON.stringify(all));
+    return true;
   } catch (_err) {
-    // Ignore quota errors
+    return false;
   }
-  return journal;
 }
 
 export function clearAllSessionData() {

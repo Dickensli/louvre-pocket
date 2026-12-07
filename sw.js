@@ -177,6 +177,7 @@ const PRECACHE_ASSETS = [
   "./src/ui/footprint-view.js",
   "./src/ui/settings-modal.js",
   "./src/ui/sim-panel.js",
+  "./src/ui/e2e-panel.js",
 ];
 
 self.addEventListener("install", (event) => {

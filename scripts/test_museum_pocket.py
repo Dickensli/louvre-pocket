@@ -483,6 +483,44 @@ async def test_mock_bff_contract():
                         assert m.type == WSMsgType.TEXT and "setupComplete" in m.data, (
                             f"mock_bff WS failed after {bad_frame}: {m.type} {m.data!r}"
                         )
+
+                # Direct public API emulation contracts (models + generateContent old/new/404)
+                async with sess.get(f"{base}/v1beta/models") as r_nokey:
+                    assert r_nokey.status == 403, f"Expected 403 on /v1beta/models without key, got {r_nokey.status}"
+                async with sess.get(f"{base}/v1beta/models", headers={"x-goog-api-key": "mock-key"}) as r_models:
+                    assert r_models.status == 200
+                    mdata = await r_models.json()
+                    names = {m["name"] for m in mdata.get("models", [])}
+                    assert "models/gemini-4-hydrogen" in names and "models/gemini-4-live" in names
+
+                async with sess.post(
+                    f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
+                    headers={"x-goog-api-key": "mock-key"},
+                    json={"contents": [{"role": "user", "parts": [{"text": "你好"}]}], "generationConfig": {"maxOutputTokens": 560}},
+                ) as r_old:
+                    assert r_old.status == 200
+                    d_old = await r_old.json()
+                    c0 = d_old["candidates"][0]
+                    assert c0["finishReason"] == "MAX_TOKENS" and not c0.get("content", {}).get("parts")
+
+                async with sess.post(
+                    f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
+                    headers={"x-goog-api-key": "mock-key"},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": "请介绍蒙娜丽莎"}]}],
+                        "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
+                    },
+                ) as r_new:
+                    assert r_new.status == 200
+                    d_new = await r_new.json()
+                    assert d_new["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+                async with sess.post(
+                    f"{base}/v1beta/models/no-such-model:generateContent",
+                    headers={"x-goog-api-key": "mock-key"},
+                    json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+                ) as r_404:
+                    assert r_404.status == 404
         except ImportError:
             pass
     finally:
@@ -499,6 +537,8 @@ def test_frontend_regression_guards():
     storage_js = (ROOT / "src" / "engine" / "storage.js").read_text(encoding="utf-8")
     settings_js = (ROOT / "src" / "ui" / "settings-modal.js").read_text(encoding="utf-8")
     bidi_js = (ROOT / "src" / "engine" / "gemini-bidi.js").read_text(encoding="utf-8")
+    snap_js = (ROOT / "src" / "engine" / "gemini-snap.js").read_text(encoding="utf-8")
+    bff_py = (ROOT / "bff" / "server.py").read_text(encoding="utf-8")
     app_js = (ROOT / "src" / "app.js").read_text(encoding="utf-8")
     walk_js = (ROOT / "src" / "ui" / "walk-stage.js").read_text(encoding="utf-8")
     locator_js = (ROOT / "src" / "ui" / "locator-drawer.js").read_text(encoding="utf-8")
@@ -509,11 +549,14 @@ def test_frontend_regression_guards():
     assert 'sanitizeBffUrl(rawBff, "")' in settings_js
     assert "this.micStartPromise = null;" in bidi_js and "this.micStartPromise === startPromise" in bidi_js
     assert "this.setupCompleted = false;" in bidi_js and "if (code === 1000)" in bidi_js
+    assert "maxOutputTokens: 4096" in snap_js and 'thinkingLevel: "low"' in snap_js
+    assert '"maxOutputTokens": 4096' in bff_py
     assert "preferMatchedChatKey: true" in app_js and "this.openArtwork(target)" in app_js
-    assert 'this.walkStage.liveSubtitle = ""' in app_js and 'this.walkStage.liveUserText = ""' in app_js
+    assert "getContext: () => this.#captureLiveTurnContext()" in app_js and "this.liveTracker.finalizeAll()" in app_js
     assert "this.audioPlayer.loading" in app_js
-    assert "this.liveTurnContext = null;" in app_js and "#captureLiveTurnContext()" in app_js
+    assert "#captureLiveTurnContext()" in app_js
     assert "切换博物馆失败" in app_js
+    assert 'capture: "environment"' not in walk_js
     assert "this.openCameraInline({ synthetic: this.cameraSynthetic })" in walk_js
     assert "if (this.asrRec !== rec) return;" in walk_js
     assert 'this.inRoomFilter = "";' in walk_js and "this.ctx.live.disconnect();" in walk_js

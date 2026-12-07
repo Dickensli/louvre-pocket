@@ -9,14 +9,32 @@
 
 import { getApiKeyInMemory, getProxyTokenInMemory } from "./storage.js";
 
-const PUBLIC_GEMINI_WS =
-  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-const PUBLIC_GEMINI_HTTP =
-  "https://generativelanguage.googleapis.com/v1beta/models";
-const PUBLIC_GEMINI_INTERACTIONS =
-  "https://generativelanguage.googleapis.com/v1beta/interactions";
-const PUBLIC_GEMINI_VOICES =
-  "https://generativelanguage.googleapis.com/v1beta/voices";
+let directApiBaseOverride = "";
+const isLoopbackHost = (h) => h === "127.0.0.1" || h === "localhost";
+
+export function setDirectApiBaseForTests(base) {
+  if (!base) {
+    directApiBaseOverride = "";
+    return true;
+  }
+  if (typeof window === "undefined" || !isLoopbackHost(window.location.hostname)) {
+    return false;
+  }
+  try {
+    const u = new URL(String(base));
+    if ((u.protocol === "http:" || u.protocol === "https:") && isLoopbackHost(u.hostname)) {
+      directApiBaseOverride = u.origin;
+      return true;
+    }
+  } catch (_err) {
+    // Ignore invalid URL
+  }
+  return false;
+}
+
+export function getDirectApiBase() {
+  return directApiBaseOverride || "https://generativelanguage.googleapis.com";
+}
 
 /**
  * Builds a museum- and artwork-grounded System Instruction (SI) from the active
@@ -78,9 +96,15 @@ export function buildMuseumSystemInstruction(
     })
     .join("；");
 
+  const styleLine =
+    langMode === "en"
+      ? "Answer in plain conversational text; do not use Markdown (no **, #, or bullet markers)."
+      : "回答用自然口语的纯文本短段落，不要使用 Markdown（不要 **、#、列表符号）。";
+
   return [
     langRule,
     "每次回答简洁有力（约 25–45 秒口语或 2–4 句精炼文字，用户追问再展开），优先指引肉眼在原作上立刻能看到的构图、光影、手势或材质细节。",
+    styleLine,
     factSheet,
     "如果用户拍了照片或打开实时镜头对准了作品，请先结合画面特征直接指认，再回答问题。",
     roomLine,
@@ -118,9 +142,10 @@ export function resolveLiveWebSocketConfig(prefs) {
 
   // Note: Browser WebSocket API cannot set custom x-goog-api-key headers on direct connections.
   // TODO(security): Prefer mode="3p-bff" (bff/server.py) so credentials stay server-side and never appear in WS URLs.
+  const wsBase = getDirectApiBase().replace(/^http/, "ws");
   return {
     mode: "3p-direct",
-    url: `${PUBLIC_GEMINI_WS}?key=${encodeURIComponent(key)}`,
+    url: `${wsBase}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(key)}`,
     protocols: [],
     ready: true,
   };
@@ -154,7 +179,8 @@ export function resolveSnapHttpConfig(prefs) {
   const model = prefs.snapModelName || "gemini-4-hydrogen";
   return {
     mode: "3p-direct",
-    url: `${PUBLIC_GEMINI_HTTP}/${encodeURIComponent(model)}:generateContent`,
+    model,
+    url: `${getDirectApiBase()}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
     headers: {
       "Content-Type": "application/json",
       "x-goog-api-key": key,
@@ -186,7 +212,39 @@ export function resolveTtsHttpConfig(prefs) {
   return {
     mode: "3p-direct",
     model,
-    url: PUBLIC_GEMINI_INTERACTIONS,
+    url: `${getDirectApiBase()}/v1beta/interactions`,
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": key,
+    },
+    ready: true,
+  };
+}
+
+export function resolveTranscribeHttpConfig(prefs) {
+  if (prefs.transportMode === "3p-bff") {
+    const base = (prefs.bffUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
+    const headers = { "Content-Type": "application/json" };
+    const token = getProxyTokenInMemory();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return {
+      mode: "3p-bff",
+      url: `${base}/api/transcribe`,
+      headers,
+      ready: true,
+    };
+  }
+
+  const key = getApiKeyInMemory();
+  if (!key) {
+    return { mode: "3p-direct", url: "", headers: {}, ready: false };
+  }
+
+  const model = prefs.asrModelName || "gemini-3.5-transcribe";
+  return {
+    mode: "3p-direct",
+    model,
+    url: `${getDirectApiBase()}/v1beta/interactions`,
     headers: {
       "Content-Type": "application/json",
       "x-goog-api-key": key,
@@ -222,7 +280,7 @@ export function resolveVoicesHttpConfig(prefs) {
 
   return {
     mode: "3p-direct",
-    url: PUBLIC_GEMINI_VOICES,
+    url: `${getDirectApiBase()}/v1beta/voices`,
     headers: {
       "Content-Type": "application/json",
       "x-goog-api-key": key,

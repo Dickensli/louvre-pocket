@@ -8,6 +8,33 @@
  * - Downscales frames on an offscreen canvas to <=768px JPEG (~45-120KB) for low-latency Live/Snap.
  */
 
+export async function makeJpegThumb(base64, maxPx = 64) {
+  const raw = String(base64 || "").trim();
+  if (!raw) return "";
+  const src = raw.startsWith("data:") ? raw : `data:image/jpeg;base64,${raw}`;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width || maxPx;
+        const h = img.naturalHeight || img.height || maxPx;
+        const scale = Math.min(1, maxPx / Math.max(w, h, 1));
+        const tw = Math.max(16, Math.round(w * scale));
+        const th = Math.max(16, Math.round(h * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = tw;
+        canvas.height = th;
+        canvas.getContext("2d").drawImage(img, 0, 0, tw, th);
+        resolve(canvas.toDataURL("image/jpeg", 0.6));
+      } catch (_err) {
+        resolve("");
+      }
+    };
+    img.onerror = () => resolve("");
+    img.src = src;
+  });
+}
+
 export class CameraLensEngine extends EventTarget {
   constructor() {
     super();
@@ -28,7 +55,9 @@ export class CameraLensEngine extends EventTarget {
         const track = this.stream?.getVideoTracks()?.[0];
         if (!track || track.readyState !== "live") {
           if (this.lastSynthetic) {
-            this.startSyntheticFeed(this.videoEl, this.lastSyntheticArtwork);
+            this.startSyntheticFeed(this.videoEl, this.lastSyntheticArtwork, {
+              label: this.lastSyntheticLabel || "",
+            });
           } else {
             this.start(this.videoEl);
           }
@@ -133,7 +162,7 @@ export class CameraLensEngine extends EventTarget {
    * Synthetic rear-camera feed for desktop/headless UI self-testing (?sim=1) without a webcam.
    * Draws an animated gallery viewfinder + artwork frame onto an offscreen canvas and calls captureStream().
    */
-  async startSyntheticFeed(videoEl = this.videoEl, artwork = null) {
+  async startSyntheticFeed(videoEl = this.videoEl, artwork = null, { label = "" } = {}) {
     if (this.noPhotoLocked) {
       this.#emit("error", { message: "已开启「禁拍展厅隐私锁」，请先解锁。" });
       return false;
@@ -142,6 +171,7 @@ export class CameraLensEngine extends EventTarget {
     this.stop(false);
     this.lastSynthetic = true;
     this.lastSyntheticArtwork = artwork;
+    this.lastSyntheticLabel = label;
     this.wantedActive = true;
     const myGen = ++this.startGen;
 
@@ -169,14 +199,23 @@ export class CameraLensEngine extends EventTarget {
       sctx.fillStyle = "#252B36";
       sctx.fillRect(168 + swayX, 83 + swayY, 304, 294);
 
-      // Artwork plaque & live frame counter
-      sctx.fillStyle = "#E2C07A";
-      sctx.font = "bold 20px sans-serif";
-      sctx.textAlign = "center";
-      sctx.fillText(artwork?.titleZh || "蒙娜丽莎 · 模拟镜头测试画面", 320 + swayX, 215 + swayY);
-      sctx.fillStyle = "#ABA497";
-      sctx.font = "14px monospace";
-      sctx.fillText(`SIMULATED REAR CAMERA · Salle ${artwork?.room || "711"} · f#${frame}`, 320 + swayX, 252 + swayY);
+      if (label) {
+        sctx.fillStyle = "#FFFFFF";
+        sctx.font = "bold 132px monospace";
+        sctx.textAlign = "center";
+        sctx.textBaseline = "middle";
+        sctx.fillText(String(label), 320 + swayX, 240 + swayY);
+        sctx.textBaseline = "alphabetic";
+      } else {
+        // Artwork plaque & live frame counter
+        sctx.fillStyle = "#E2C07A";
+        sctx.font = "bold 20px sans-serif";
+        sctx.textAlign = "center";
+        sctx.fillText(artwork?.titleZh || "蒙娜丽莎 · 模拟镜头测试画面", 320 + swayX, 215 + swayY);
+        sctx.fillStyle = "#ABA497";
+        sctx.font = "14px monospace";
+        sctx.fillText(`SIMULATED REAR CAMERA · Salle ${artwork?.room || "711"} · f#${frame}`, 320 + swayX, 252 + swayY);
+      }
     };
 
     if (typeof simCanvas.captureStream !== "function") {

@@ -13,7 +13,7 @@
  */
 
 import { synthesizeGeminiTts } from "../engine/gemini-tts.js";
-import { saveMuseumJournal } from "../engine/storage.js";
+import { APP_VERSION } from "../version.js";
 import { clear, el, showToast } from "./dom.js";
 
 export class SelfTestSimulator {
@@ -49,8 +49,7 @@ export class SelfTestSimulator {
       await this.ctx.switchMuseum(this.snapshot.museumId);
     }
     this.ctx.updatePrefs(this.snapshot.prefs);
-    this.ctx.journal = JSON.parse(JSON.stringify(this.snapshot.journal));
-    saveMuseumJournal(this.snapshot.museumId || this.ctx.museum?.id || "louvre", this.ctx.journal);
+    this.ctx.replaceActiveJournal(JSON.parse(JSON.stringify(this.snapshot.journal)));
     const savedLoc = this.snapshot.prefs.lastRoomByMuseum?.[this.ctx.museum?.id] || {};
     const roomKey = savedLoc.roomKey || this.ctx.museum?.defaultRoomKey || this.ctx.museum?.defaultRoom || "703";
     if (this.ctx.catalog.getRoomByKey(roomKey)) {
@@ -65,6 +64,7 @@ export class SelfTestSimulator {
   }
 
   mount() {
+    window.__museumSim = this;
     this.root = el("aside", {
       id: "sim-drawer",
       class: "sim-drawer",
@@ -74,6 +74,23 @@ export class SelfTestSimulator {
     this.render();
     this.pollTimer = window.setInterval(() => this.#pollStats(), 1800);
     this.#pollStats();
+  }
+
+  report() {
+    const pass = this.results.filter((r) => r.pass).length;
+    const fail = this.results.filter((r) => !r.pass).length;
+    return {
+      version: APP_VERSION,
+      mode: "sim",
+      done: !this.running && this.results.length > 0,
+      summary: { pass, fail, skip: 0 },
+      results: this.results.map((r, i) => ({
+        id: `S${i + 1}`,
+        name: r.name,
+        status: r.pass ? "pass" : "fail",
+        detail: r.detail,
+      })),
+    };
   }
 
   async #pollStats() {
@@ -227,7 +244,7 @@ export class SelfTestSimulator {
         if (ev.detail?.status === "IN_PROGRESS") sawThinking = true;
       };
       this.ctx.live.addEventListener("thinking_status", onThink);
-      this.ctx.live.sendTextQuestion(fx.sampleQuestion);
+      await this.ctx.sendLiveMessage({ text: fx.sampleQuestion });
       await waitUntil(
         () => this.ctx.getArtworkChat(activeArt?.id).length >= chatBefore + 2,
         3400
@@ -386,6 +403,7 @@ export class SelfTestSimulator {
       el(
         "button",
         {
+          id: "sim-run-all",
           class: "pill-btn pill-btn-gold pill-btn-sm",
           type: "button",
           disabled: this.running,
@@ -480,6 +498,16 @@ export class SelfTestSimulator {
     this.root.appendChild(controls);
 
     if (this.results.length) {
+      if (!this.running) {
+        const rep = this.report();
+        this.root.appendChild(
+          el("div", {
+            class: "sim-detail",
+            style: { marginTop: "6px" },
+            text: `SIM_DONE pass=${rep.summary.pass} fail=${rep.summary.fail}`,
+          })
+        );
+      }
       const list = el(
         "div",
         { class: "sim-results" },

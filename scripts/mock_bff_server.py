@@ -22,6 +22,7 @@ import json
 import math
 import mimetypes
 import os
+import re
 import struct
 import time
 import urllib.parse
@@ -42,6 +43,9 @@ STATE = {
     "textQuestions": 0,
     "snapCalls": 0,
     "ttsCalls": 0,
+    "generateCalls": 0,
+    "transcribeCalls": 0,
+    "clientContentTurns": 0,
     "lastModel": "",
     "lastThinkingLevel": "",
     "lastRoomContext": "",
@@ -155,6 +159,50 @@ def build_curator_reply(prompt: str, has_image: bool, room_ctx: str, thinking_le
     if "维米尔" in q or "837" in q or "花边" in q:
         return f"{img_note}837 室《织花边的女工》只有杂志大小，留意前景散落的红白丝线被画成柔焦，那是维米尔借鉴 17 世纪光学暗箱营造的景深。{ctx_note}"
     return f"{img_note}收到问题「{q[:40] or '识别当前展品'}」[Mock Gemini 4 模拟回复]：建议先看画面前景光影对比与人物视线引导，已验证双语 SI 与 24kHz 音频通道正常。{ctx_note}"
+
+
+def extract_image_tag(b64_data: str) -> str:
+    if not b64_data:
+        return ""
+    try:
+        raw = base64.b64decode(re.sub(r"\s+", "", b64_data), validate=False)
+    except Exception:
+        return ""
+    m = re.search(rb"E2E:(\d{4})", raw[-64:])
+    return m.group(1).decode("ascii") if m else ""
+
+
+def mock_answer(
+    question: str,
+    context_texts: list[str],
+    image_tags: list[str],
+    has_image: bool = False,
+    room_ctx: str = "",
+    thinking_level: str = "low",
+) -> str:
+    q = str(question or "").strip()
+    if re.search(r"记住暗号是[^\s，。！？,.!?“”\"']+", q):
+        return "记住了。"
+    if "暗号" in q:
+        for t in reversed(context_texts):
+            m = re.search(r"暗号是([^\s，。！？,.!?“”\"']+)", str(t))
+            if m:
+                return f"你让我记住的暗号是{m.group(1)}。"
+        return "我还没有看到你设置过暗号。"
+    if "数字" in q:
+        if image_tags:
+            return f"图里的四位数字是 {image_tags[-1]}。"
+        for t in reversed(context_texts):
+            m = re.search(r"四位数字是\s*(\d{4})", str(t))
+            if m:
+                return f"你之前发的图里四位数字是 {m.group(1)}。"
+        return "我还没有看到你发的图片。"
+    if "二十秒" in q:
+        piece = "请看画面前景的光影层次与人物构图，金色的笔触引导视线穿过整个展厅空间。"
+        return piece * 16
+    if "markdown" in q.lower():
+        return "**加粗标题**\n- 第一点\n- 第二点"
+    return build_curator_reply(q, has_image or bool(image_tags), room_ctx, thinking_level.upper())
 
 
 async def stream_live_reply(writer: asyncio.StreamWriter, handle: str, text: str, thinking_level: str):
@@ -296,6 +344,8 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                     continue
                 turns = cc.get("turns")
                 text = ""
+                if isinstance(turns, list):
+                    STATE["clientContentTurns"] += len(turns)
                 if isinstance(turns, list) and turns and isinstance(turns[0], dict):
                     parts = turns[0].get("parts")
                     if isinstance(parts, list) and parts and isinstance(parts[0], dict):
@@ -337,7 +387,7 @@ async def send_http(
         "Connection": "close",
         "Cache-Control": "no-store",
         "Access-Control-Allow-Origin": f"http://{HOST}:{PORT}",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, x-goog-api-key",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     }
     if extra_headers:
@@ -374,12 +424,23 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 k, v = line.decode("latin1").split(":", 1)
                 headers[k.strip().lower()] = v.strip()
 
-        if path == "/ws/live" and headers.get("upgrade", "").lower() == "websocket":
+        ws_bidi_path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        if path in ("/ws/live", ws_bidi_path) and headers.get("upgrade", "").lower() == "websocket":
             origin = headers.get("origin", "")
             allowed_ws_origins = {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
             if origin and origin not in allowed_ws_origins:
                 await send_http(writer, 403, "text/plain", b"Disallowed Origin")
                 return
+            if path == ws_bidi_path:
+                qs = urllib.parse.parse_qs(parsed.query)
+                if not (qs.get("key") and qs["key"][0].strip()):
+                    await send_http(
+                        writer,
+                        403,
+                        "application/json; charset=utf-8",
+                        json.dumps({"error": {"code": 403, "message": "API key required", "status": "PERMISSION_DENIED"}}).encode("utf-8"),
+                    )
+                    return
             await handle_ws(reader, writer, headers)
             return
 
@@ -436,6 +497,9 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                     "textQuestions": STATE["textQuestions"],
                     "snapCalls": STATE["snapCalls"],
                     "ttsCalls": STATE["ttsCalls"],
+                    "generateCalls": STATE["generateCalls"],
+                    "transcribeCalls": STATE["transcribeCalls"],
+                    "clientContentTurns": STATE["clientContentTurns"],
                     "lastModel": STATE["lastModel"],
                     "lastThinkingLevel": STATE["lastThinkingLevel"],
                     "lastHandle": STATE["lastHandle"],
@@ -481,6 +545,9 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 STATE["textQuestions"] = 0
                 STATE["snapCalls"] = 0
                 STATE["ttsCalls"] = 0
+                STATE["generateCalls"] = 0
+                STATE["transcribeCalls"] = 0
+                STATE["clientContentTurns"] = 0
                 STATE["resumedSessions"] = 0
                 STATE["contextUpdates"] = 0
             await send_http(
@@ -576,6 +643,269 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 200,
                 "application/json; charset=utf-8",
                 json.dumps(payload).encode("utf-8"),
+            )
+            return
+
+        if path == "/v1beta/models" and method == "GET":
+            qs = urllib.parse.parse_qs(parsed.query)
+            api_key = headers.get("x-goog-api-key", "").strip() or (qs.get("key", [""])[0].strip())
+            if not api_key:
+                await send_http(
+                    writer,
+                    403,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 403, "message": "API key required", "status": "PERMISSION_DENIED"}}).encode("utf-8"),
+                )
+                return
+            models_payload = {
+                "models": [
+                    {"name": "models/gemini-4-hydrogen"},
+                    {"name": "models/gemini-4-live"},
+                    {"name": "models/gemini-3.8-flash-tts"},
+                    {"name": "models/gemini-3.5-transcribe"},
+                ]
+            }
+            await send_http(writer, 200, "application/json; charset=utf-8", json.dumps(models_payload).encode("utf-8"))
+            return
+
+        if path.startswith("/v1beta/models/") and path.endswith(":generateContent") and method == "POST":
+            qs = urllib.parse.parse_qs(parsed.query)
+            api_key = headers.get("x-goog-api-key", "").strip() or (qs.get("key", [""])[0].strip())
+            if not api_key:
+                await send_http(
+                    writer,
+                    403,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 403, "message": "API key required", "status": "PERMISSION_DENIED"}}).encode("utf-8"),
+                )
+                return
+            model_raw = urllib.parse.unquote(path[len("/v1beta/models/") : -len(":generateContent")])
+            model_name = model_raw[len("models/") :] if model_raw.startswith("models/") else model_raw
+            known_models = {
+                "gemini-4-hydrogen",
+                "gemini-4-live",
+                "gemini-3.8-flash-tts",
+                "gemini-3.5-transcribe",
+            }
+            if model_name not in known_models:
+                await send_http(
+                    writer,
+                    404,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 404, "message": f"models/{model_name} is not found", "status": "NOT_FOUND"}}).encode("utf-8"),
+                )
+                return
+            try:
+                req_data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": "Invalid JSON body", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+            if not isinstance(req_data, dict):
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": "JSON body must be an object", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+            contents = req_data.get("contents")
+            if (
+                not isinstance(contents, list)
+                or not contents
+                or not all(isinstance(c, dict) for c in contents)
+                or contents[0].get("role") != "user"
+                or contents[-1].get("role") != "user"
+            ):
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": 400,
+                                "message": "contents must be a non-empty list whose first and last roles are user",
+                                "status": "INVALID_ARGUMENT",
+                            }
+                        }
+                    ).encode("utf-8"),
+                )
+                return
+            gen_cfg = req_data.get("generationConfig")
+            if gen_cfg is None:
+                gen_cfg = {}
+            if not isinstance(gen_cfg, dict):
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": "generationConfig must be an object", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+            think_cfg = gen_cfg.get("thinkingConfig")
+            if think_cfg is not None and not isinstance(think_cfg, dict):
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": "thinkingConfig must be an object", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+            thinking_level = str((think_cfg or {}).get("thinkingLevel") or "high").strip().lower()
+            if thinking_level == "minimal":
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": "thinkingLevel minimal is not supported", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+            thinking_costs = {"high": 2000, "medium": 1000, "low": 300}
+            if thinking_level not in thinking_costs:
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": f"Invalid thinkingLevel: {thinking_level}", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+            raw_max = gen_cfg.get("maxOutputTokens", 65536)
+            if not isinstance(raw_max, int) or isinstance(raw_max, bool) or raw_max <= 0:
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": "maxOutputTokens must be a positive integer", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+
+            STATE["generateCalls"] += 1
+            if raw_max < thinking_costs[thinking_level] + 60:
+                await send_http(
+                    writer,
+                    200,
+                    "application/json; charset=utf-8",
+                    json.dumps({"candidates": [{"content": {"role": "model"}, "finishReason": "MAX_TOKENS", "index": 0}]}).encode("utf-8"),
+                )
+                return
+
+            context_texts = []
+            for turn in contents[:-1]:
+                parts = turn.get("parts")
+                if not isinstance(parts, list):
+                    continue
+                for p in parts:
+                    if isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"].strip():
+                        context_texts.append(p["text"])
+            last_parts = contents[-1].get("parts")
+            if not isinstance(last_parts, list):
+                last_parts = []
+            q_parts = []
+            image_tags = []
+            has_img = False
+            for p in last_parts:
+                if not isinstance(p, dict):
+                    continue
+                if isinstance(p.get("text"), str):
+                    q_parts.append(p["text"])
+                inline = p.get("inlineData")
+                if isinstance(inline, dict) and isinstance(inline.get("data"), str) and inline["data"]:
+                    has_img = True
+                    tag = extract_image_tag(inline["data"])
+                    if tag:
+                        image_tags.append(tag)
+            si = req_data.get("systemInstruction")
+            si_parts = si.get("parts") if isinstance(si, dict) else []
+            si_text = str(si_parts[0].get("text") or "") if isinstance(si_parts, list) and si_parts and isinstance(si_parts[0], dict) else ""
+            room_ctx = extract_context_headline(si_text)
+            ans = mock_answer(
+                "\n".join(q_parts),
+                context_texts,
+                image_tags,
+                has_image=has_img,
+                room_ctx=room_ctx,
+                thinking_level=thinking_level,
+            )
+            await send_http(
+                writer,
+                200,
+                "application/json; charset=utf-8",
+                json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "content": {"role": "model", "parts": [{"text": ans}]},
+                                "finishReason": "STOP",
+                                "index": 0,
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+            )
+            return
+
+        if path == "/v1beta/interactions" and method == "POST":
+            qs = urllib.parse.parse_qs(parsed.query)
+            api_key = headers.get("x-goog-api-key", "").strip() or (qs.get("key", [""])[0].strip())
+            if not api_key:
+                await send_http(
+                    writer,
+                    403,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 403, "message": "API key required", "status": "PERMISSION_DENIED"}}).encode("utf-8"),
+                )
+                return
+            try:
+                req_data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": "Invalid JSON body", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+            if not isinstance(req_data, dict):
+                await send_http(
+                    writer,
+                    400,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": {"code": 400, "message": "JSON body must be an object", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
+                )
+                return
+            model_raw = str(req_data.get("model") or "")
+            model_name = model_raw[len("models/") :] if model_raw.startswith("models/") else model_raw
+            if model_name == "gemini-3.8-flash-tts":
+                STATE["ttsCalls"] += 1
+                wav_b64 = base64.b64encode(synth_wav24k(duration_s=0.45, freq=493.88)).decode("ascii")
+                await send_http(
+                    writer,
+                    200,
+                    "application/json; charset=utf-8",
+                    json.dumps(
+                        {
+                            "status": "completed",
+                            "steps": [
+                                {
+                                    "type": "model_output",
+                                    "content": [{"type": "audio", "data": wav_b64, "mime_type": "audio/wav"}],
+                                }
+                            ],
+                        }
+                    ).encode("utf-8"),
+                )
+                return
+            await send_http(
+                writer,
+                400,
+                "application/json; charset=utf-8",
+                json.dumps({"error": {"code": 400, "message": "Unsupported interactions model or input", "status": "INVALID_ARGUMENT"}}).encode("utf-8"),
             )
             return
 

@@ -8,6 +8,8 @@
  *   healthy RTT probes to prevent rapid flapping between galleries.
  */
 
+import { getDirectApiBase } from "./transport.js";
+
 export class ConnectivityEngine extends EventTarget {
   constructor(getPrefs, hasCredentials, getApiKey = () => "") {
     super();
@@ -126,7 +128,7 @@ export class ConnectivityEngine extends EventTarget {
     const timer = window.setTimeout(() => ctrl.abort(), 4500);
     try {
       const resp = await fetch(
-        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+        `${getDirectApiBase()}/v1beta/models?pageSize=1`,
         {
           cache: "no-store",
           headers: apiKey ? { "x-goog-api-key": apiKey } : {},

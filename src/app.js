@@ -12,9 +12,10 @@
  */
 
 import { OfflineAudioPlayer } from "./engine/audio-player.js";
-import { CameraLensEngine } from "./engine/camera-lens.js";
+import { CameraLensEngine, makeJpegThumb } from "./engine/camera-lens.js";
 import { MuseumCatalog } from "./engine/catalog.js";
 import { ConnectivityEngine } from "./engine/connectivity.js";
+import { ConversationStore, LiveTurnTracker } from "./engine/conversation.js";
 import { GeminiBidiEngine } from "./engine/gemini-bidi.js";
 import { askSnapQuestion } from "./engine/gemini-snap.js";
 import { identifyArtworkLocally } from "./engine/local-vision.js";
@@ -47,9 +48,6 @@ class MuseumApp {
     this.museumSwitchEpoch = 0;
     this.journal = null;
     this.currentArtwork = null;
-    this.lastUserQuestion = "";
-    this.userTurnLogged = false;
-    this.liveTurnContext = null;
     this.gpsSuggestionDismissedWing = "";
     this.modalCleanup = null;
 
@@ -65,11 +63,32 @@ class MuseumApp {
       () => getApiKeyInMemory()
     );
     this.live = new GeminiBidiEngine(() => this.prefs, this.connectivity);
+    this.conversation = new ConversationStore({
+      getJournal: () => this.journal,
+      persist: () => this.#saveActiveJournal(),
+    });
+    this.liveTracker = new LiveTurnTracker({
+      store: this.conversation,
+      getContext: () => this.#captureLiveTurnContext(),
+      isModelAudioPlaying: () =>
+        typeof this.live.isModelAudioPlaying === "function"
+          ? this.live.isModelAudioPlaying()
+          : Boolean(this.live.activeSources?.size),
+      onModelMessageDone: (info) => {
+        if (info.ctx.museumId && info.ctx.museumId !== (this.museum?.id || "")) return;
+        this.#logQa(
+          info.userText || "🎙️ 实时语音提问",
+          info.modelText,
+          info.ctx.artwork,
+          info.ctx.roomNum
+        );
+      },
+    });
   }
 
   #saveActiveJournal() {
-    if (!this.journal) return;
-    saveMuseumJournal(this.museum?.id || this.prefs.activeMuseumId || "louvre", this.journal);
+    if (!this.journal) return false;
+    return saveMuseumJournal(this.museum?.id || this.prefs.activeMuseumId || "louvre", this.journal);
   }
 
   getPrefs() {
@@ -116,6 +135,7 @@ class MuseumApp {
         const room = this.positioning.getRoom();
         const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
         this.live.setContext(room, this.currentArtwork, peers, this.museum);
+        this.#seedLiveHistory();
         if (this.walkStage) this.walkStage.render();
       }
     }
@@ -200,12 +220,17 @@ class MuseumApp {
     }
     this.connectivity.start();
 
-    // Activate self-test simulator drawer ONLY when explicitly opened with ?sim=1
+    // Activate self-test simulator drawer ONLY when explicitly opened with ?sim=1 or ?e2e=1
     const params = new URLSearchParams(window.location.search);
     if (params.get("sim") === "1") {
       const { SelfTestSimulator } = await import("./ui/sim-panel.js");
       this.simulator = new SelfTestSimulator(this);
       this.simulator.mount();
+    }
+    if (params.get("e2e") === "1") {
+      const { E2EPanel } = await import("./ui/e2e-panel.js");
+      this.e2e = new E2EPanel(this);
+      this.e2e.mount();
     }
   }
 
@@ -219,9 +244,9 @@ class MuseumApp {
       this.walkStage?.exitLiveMode();
     }
     this.walkStage?.closeCameraInline();
-    this.lastUserQuestion = "";
-    this.userTurnLogged = false;
-    this.liveTurnContext = null;
+    this.liveTracker.finalizeAll();
+    this.conversation.failPending("已切换博物馆，本次请求已取消。");
+    this.conversation.flush();
 
     let nextCfg;
     try {
@@ -240,6 +265,7 @@ class MuseumApp {
     const gpsBanner = document.getElementById("gps-banner");
     if (gpsBanner) gpsBanner.classList.add("hidden");
     this.journal = loadMuseumJournal(nextCfg.id, nextCfg.defaultRoom);
+    this.conversation.notifyReset();
     this.prefs = savePrefs({ activeMuseumId: nextCfg.id });
 
     const savedLoc = this.prefs.lastRoomByMuseum?.[nextCfg.id] || {};
@@ -317,6 +343,18 @@ class MuseumApp {
   }
 
   #registerServiceWorker() {
+    const isLoopback =
+      window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
+    const params = new URLSearchParams(window.location.search);
+    if (isLoopback && (params.get("sim") === "1" || params.get("e2e") === "1")) {
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) => regs.forEach((r) => r.unregister().catch(() => {})))
+          .catch(() => {});
+      }
+      return;
+    }
     if ("serviceWorker" in navigator) {
       const hadController = Boolean(navigator.serviceWorker.controller);
       let reloading = false;
@@ -383,8 +421,7 @@ class MuseumApp {
     });
 
     document.getElementById("btn-settings").addEventListener("click", () => {
-      this.closeModal();
-      openSettingsModal(document.getElementById("modal-root"), this);
+      this.openSettings();
     });
 
     // Earbud Mini-Audio Dock controls
@@ -431,6 +468,7 @@ class MuseumApp {
         }
       });
       this.live.setContext(room, this.currentArtwork, roomArts, this.museum);
+      this.#seedLiveHistory();
       if (transitHint) showToast(transitHint, 3800);
     });
 
@@ -472,21 +510,17 @@ class MuseumApp {
 
     this.live.addEventListener("state", (ev) => {
       if (ev.detail.state === "idle") {
-        this.lastUserQuestion = "";
-        this.userTurnLogged = false;
-        this.liveTurnContext = null;
+        this.liveTracker.finalizeAll();
         if (this.walkStage) {
           const hadLiveUi =
             this.walkStage.liveActive ||
             this.walkStage.micActive ||
             this.walkStage.thinkingActive ||
-            Boolean(this.walkStage.liveSubtitle) ||
-            Boolean(this.walkStage.liveUserText);
+            Boolean(this.walkStage.liveStatusText);
           this.walkStage.liveActive = false;
           this.walkStage.micActive = false;
           this.walkStage.thinkingActive = false;
-          this.walkStage.liveSubtitle = "";
-          this.walkStage.liveUserText = "";
+          this.walkStage.liveStatusText = "";
           if (hadLiveUi) {
             this.walkStage.renderDock();
             this.walkStage.renderChatSheet();
@@ -494,9 +528,18 @@ class MuseumApp {
         }
         return;
       }
-      if (this.walkStage.liveActive) {
-        this.walkStage.setLiveSubtitle(ev.detail.message || this.walkStage.liveSubtitle);
+      if (ev.detail.state === "connected" && typeof this.live.seedHistory !== "function") {
+        if (!this.live.resumptionHandle) this.liveTracker.resetSeen();
+        this.#seedLiveHistory();
       }
+      if (this.walkStage?.liveActive && ev.detail.message) {
+        this.walkStage.setLiveStatus(ev.detail.message);
+      }
+    });
+
+    this.live.addEventListener("session_started", (ev) => {
+      if (!ev.detail?.resumed) this.liveTracker.resetSeen();
+      this.#seedLiveHistory();
     });
 
     this.live.addEventListener("context_updated", (ev) => {
@@ -512,101 +555,54 @@ class MuseumApp {
       this.walkStage.setThinkingActive(ev.detail.status === "IN_PROGRESS");
     });
 
-    this.live.addEventListener("user_text", (ev) => {
-      const txt = ev.detail.text || "";
-      this.liveTurnContext = this.#captureLiveTurnContext();
-      this.lastUserQuestion = txt;
-      this.userTurnLogged = false;
-      this.walkStage.setLiveUserText(txt);
+    this.live.addEventListener("input_transcript", (ev) => {
+      this.liveTracker.onInputDelta(ev.detail?.delta);
     });
 
     this.live.addEventListener("user_transcript", (ev) => {
-      const txt = ev.detail.text || "";
-      if (!this.liveTurnContext) {
-        this.liveTurnContext = this.#captureLiveTurnContext();
-      }
-      this.lastUserQuestion = txt;
-      this.userTurnLogged = false;
-      this.walkStage.setLiveUserText(txt);
+      this.liveTracker.onInputDelta(ev.detail?.delta);
     });
 
     this.live.addEventListener("model_audio", () => {
       if (this.audioPlayer.playing || this.audioPlayer.paused || this.audioPlayer.loading) {
         this.audioPlayer.stop();
       }
+      this.liveTracker.onModelAudio();
+    });
+
+    this.live.addEventListener("output_transcript", (ev) => {
+      if (this.audioPlayer.playing || this.audioPlayer.paused || this.audioPlayer.loading) {
+        this.audioPlayer.stop();
+      }
+      this.liveTracker.onOutputDelta(ev.detail?.delta);
     });
 
     this.live.addEventListener("model_transcript", (ev) => {
       if (this.audioPlayer.playing || this.audioPlayer.paused || this.audioPlayer.loading) {
         this.audioPlayer.stop();
       }
-      if (!this.liveTurnContext) {
-        this.liveTurnContext = this.#captureLiveTurnContext();
-      }
-      this.walkStage.setLiveSubtitle(ev.detail.full);
+      this.liveTracker.onOutputDelta(ev.detail?.delta);
+    });
+
+    this.live.addEventListener("turn_complete", (ev) => {
+      this.liveTracker.onTurnComplete({ thinking: Boolean(ev.detail?.thinking) });
     });
 
     this.live.addEventListener("turn_done", (ev) => {
-      const text = (ev.detail.text || "").trim();
-      if (!text) return;
-      const turnCtx = this.liveTurnContext || this.#captureLiveTurnContext();
-      if (turnCtx.museumId && turnCtx.museumId !== (this.museum?.id || "")) {
-        if (!ev.detail.inProgress) {
-          this.lastUserQuestion = "";
-          this.userTurnLogged = false;
-          this.liveTurnContext = null;
-        }
-        return;
-      }
-      const art = turnCtx.artwork;
-      const chatKey = turnCtx.chatKey;
-      const question =
-        (this.lastUserQuestion || this.walkStage.liveUserText || "").trim() || "🎙️ 实时语音提问";
-
-      if (!this.userTurnLogged) {
-        this.appendArtworkChat(chatKey, {
-          role: "user",
-          text: question,
-          hasImage: turnCtx.hasImage,
-          source: "live",
-        });
-        this.userTurnLogged = true;
-      }
-      this.appendArtworkChat(chatKey, {
-        role: "model",
-        text,
-        source: "live",
-      });
-      this.#logQa(question, text, art, turnCtx.roomNum);
-
-      if (!ev.detail.inProgress) {
-        this.lastUserQuestion = "";
-        this.userTurnLogged = false;
-        this.liveTurnContext = null;
-        this.walkStage.liveUserText = "";
-        this.walkStage.liveSubtitle = "";
-      }
-      this.walkStage.renderChatSheet();
+      this.liveTracker.onTurnComplete({ thinking: Boolean(ev.detail?.inProgress) });
     });
 
-    this.live.addEventListener("interrupted", () => {
-      this.lastUserQuestion = "";
-      this.userTurnLogged = false;
-      this.liveTurnContext = null;
-      this.walkStage.liveUserText = "";
-      this.walkStage.liveSubtitle = "";
-      this.walkStage.thinkingActive = false;
-      this.walkStage.renderChatSheet();
+    this.live.addEventListener("idle", () => {
+      this.liveTracker.onIdle();
     });
 
     this.live.addEventListener("turn_idle", () => {
-      this.lastUserQuestion = "";
-      this.userTurnLogged = false;
-      this.liveTurnContext = null;
-      this.walkStage.liveUserText = "";
-      this.walkStage.liveSubtitle = "";
-      this.walkStage.thinkingActive = false;
-      this.walkStage.renderChatSheet();
+      this.liveTracker.onIdle();
+    });
+
+    this.live.addEventListener("interrupted", () => {
+      this.liveTracker.onInterrupted();
+      this.walkStage?.setThinkingActive(false);
     });
 
     this.live.addEventListener("error", (ev) => {
@@ -719,6 +715,11 @@ class MuseumApp {
   openLocator(initialMode = "map") {
     this.closeModal();
     openLocatorDrawer(document.getElementById("modal-root"), this, initialMode);
+  }
+
+  openSettings() {
+    this.closeModal();
+    openSettingsModal(document.getElementById("modal-root"), this);
   }
 
   openRouteDrawer(initialTab = "tour") {
@@ -852,6 +853,7 @@ class MuseumApp {
     const room = this.positioning.getRoom();
     const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
     this.live.setContext(room, art, peers, this.museum);
+    this.#seedLiveHistory();
     if (autoplay) {
       const lang = this.prefs.langMode === "en" ? "en" : "zh";
       this.playArtwork(art, "hook", lang);
@@ -863,6 +865,36 @@ class MuseumApp {
     const room = this.positioning.getRoom();
     const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
     this.live.setContext(room, art, peers, this.museum);
+    this.#seedLiveHistory();
+  }
+
+  #seedLiveHistory() {
+    if (!this.live.isConnected() || !this.walkStage) return;
+    const chatKey = this.walkStage.getActiveChatKey();
+    const { turns, ids } = this.conversation.unseenForLive(chatKey, this.liveTracker.seenIds);
+    if (turns.length) {
+      if (typeof this.live.seedHistory === "function") {
+        this.live.seedHistory(turns);
+      } else if (typeof this.live.seedConversationHistory === "function") {
+        this.live.seedConversationHistory(turns);
+      }
+    }
+    ids.forEach((id) => this.liveTracker.seenIds.add(id));
+  }
+
+  async sendLiveMessage({ text = "", photoB64 = "" } = {}) {
+    const q = String(text || "").trim();
+    if (!q && !photoB64) return false;
+    const thumb = photoB64 ? await makeJpegThumb(photoB64, 64) : "";
+    this.liveTracker.noteUserTyped(q || "📷 请看这张照片", {
+      hasImage: Boolean(photoB64),
+      thumb,
+      photoBase64: photoB64,
+    });
+    if (typeof this.live.sendText === "function") {
+      return photoB64 ? await this.live.sendPhoto(photoB64, q) : this.live.sendText(q);
+    }
+    return this.live.sendTextQuestion(q, photoB64);
   }
 
   playArtwork(art, tier = "full", lang = null) {
@@ -874,49 +906,29 @@ class MuseumApp {
   /* ---------- Per-Artwork Primary-Key History + Local/API Unified Q&A & Visual Match ---------- */
 
   getArtworkChat(artId) {
-    if (!artId) return [];
-    const map = this.journal.artworkChats || {};
-    return Array.isArray(map[artId]) ? map[artId] : [];
+    return this.conversation.list(artId);
   }
 
   appendArtworkChat(artId, entry) {
-    if (!artId || !entry || !entry.text) return;
-    const now = new Date();
-    const hh = String(now.getHours()).padStart(2, "0");
-    const mm = String(now.getMinutes()).padStart(2, "0");
-    if (
-      !this.journal.artworkChats ||
-      typeof this.journal.artworkChats !== "object" ||
-      Array.isArray(this.journal.artworkChats)
-    ) {
-      this.journal.artworkChats = {};
+    if (!artId || !entry || !entry.text) return null;
+    const source = entry.source === "api" ? "text" : entry.source || "text";
+    const msg = this.conversation.append(artId, { ...entry, source });
+    if (msg && entry.retryPhotoB64) {
+      this.conversation.setPhoto(msg.id, entry.retryPhotoB64);
     }
-    const list = Array.isArray(this.journal.artworkChats[artId])
-      ? this.journal.artworkChats[artId]
-      : [];
-    list.push({
-      role: entry.role === "user" ? "user" : "model",
-      text: String(entry.text),
-      hasImage: Boolean(entry.hasImage),
-      source: entry.source || "api",
-      matchedArtworkId: entry.matchedArtworkId || "",
-      visualMatches: Array.isArray(entry.visualMatches) ? entry.visualMatches : undefined,
-      retryPhotoB64: entry.retryPhotoB64 || "",
-      time: `${hh}:${mm}`,
-    });
-    // Strip heavy base64 retry payloads from older messages before saving to localStorage
-    const trimmed = list.slice(-30).map((m, idx, arr) =>
-      idx < arr.length - 2 && m.retryPhotoB64 ? { ...m, retryPhotoB64: "" } : m
-    );
-    this.journal.artworkChats[artId] = trimmed;
-    this.#saveActiveJournal();
+    return msg;
   }
 
   clearArtworkChat(artId) {
-    if (!artId || !this.journal.artworkChats) return;
-    delete this.journal.artworkChats[artId];
-    this.#saveActiveJournal();
+    if (!artId) return;
+    this.conversation.clear(artId);
     showToast("已清空该作品的独立对话记录");
+  }
+
+  replaceActiveJournal(journal) {
+    this.journal = journal;
+    this.#saveActiveJournal();
+    this.conversation.notifyReset();
   }
 
   /**
@@ -954,21 +966,30 @@ class MuseumApp {
       if (loc.autoLockRecommended && top.artwork.id !== art?.id) {
         autoNavigatedArtwork = top.artwork;
       }
+      const thumb = jpegBase64 ? await makeJpegThumb(jpegBase64, 64) : "";
+      if ((this.museum?.id || "") !== opMuseumId) {
+        return { ok: false, error: "已切换博物馆，取消本次识图" };
+      }
       // Write candidates under the artwork the user will actually view so retry/match chips stay visible
       const targetChatKey = autoNavigatedArtwork?.id || chatKey;
-      this.appendArtworkChat(targetChatKey, {
+      this.conversation.append(targetChatKey, {
         role: "user",
         text: "📷 本地离线拍画识图",
         hasImage: true,
+        thumb,
         source: "local",
+        status: "done",
       });
-      this.appendArtworkChat(targetChatKey, {
+      const modelMsg = this.conversation.append(targetChatKey, {
         role: "model",
         text: `手机本地离线识图候选：\n${summaryLines.join("\n")}\n点击下方按钮即可进入作品主界面；如果没认对，可一键切 API 重识。`,
         source: "local",
+        status: "done",
         visualMatches: matchesMeta,
-        retryPhotoB64: jpegBase64,
       });
+      if (modelMsg && jpegBase64) {
+        this.conversation.setPhoto(modelMsg.id, jpegBase64);
+      }
 
       if (autoNavigatedArtwork) {
         this.openArtwork(autoNavigatedArtwork);
@@ -998,14 +1019,14 @@ class MuseumApp {
   }
 
   /**
-   * Unified text/ASR + optional photo handler governed by top-level Local/API switch!
+   * Single text-mode entry governed by top-level Local/API switch!
    */
-  async handleUnifiedTextOrPhoto(question, photoB64 = "", artwork = null) {
+  async sendChatMessage({ text = "", photoB64 = "", artwork = null } = {}) {
     const useLocal = this.prefs.execMode === "local" || this.prefs.offlineLock;
     if (useLocal) {
-      return this.#answerLocally(question, photoB64, artwork);
+      return this.#answerLocally(text, photoB64, artwork);
     }
-    return this.askTypedWithPhoto(question, photoB64, artwork);
+    return this.askTypedWithPhoto(text, photoB64, artwork);
   }
 
   async #answerLocally(question, photoB64, artwork) {
@@ -1015,12 +1036,18 @@ class MuseumApp {
     const isEn = this.prefs.langMode === "en";
     const q = String(question || "").trim();
     const ql = q.toLowerCase();
+    const thumb = photoB64 ? await makeJpegThumb(photoB64, 64) : "";
+    if ((this.museum?.id || "") !== opMuseumId) {
+      return { ok: false, error: "已切换博物馆，取消本次检索" };
+    }
 
-    this.appendArtworkChat(chatKey, {
+    this.conversation.append(chatKey, {
       role: "user",
       text: q,
       hasImage: Boolean(photoB64),
+      thumb,
       source: "local",
+      status: "done",
     });
 
     // 1) Check current artwork's offline Q&A & story first
@@ -1035,10 +1062,11 @@ class MuseumApp {
       if (qaHit) {
         const hitQ = isEn ? qaHit.qEn || qaHit.q : qaHit.q;
         const hitA = isEn ? qaHit.aEn || qaHit.a : qaHit.a;
-        this.appendArtworkChat(chatKey, {
+        this.conversation.append(chatKey, {
           role: "model",
           text: isEn ? `[Offline Curated Q&A]\n${hitQ}\n${hitA}` : `【本画离线精选答复】\n${hitQ}\n${hitA}`,
           source: "local",
+          status: "done",
         });
         return { ok: true, answer: hitA };
       }
@@ -1087,14 +1115,28 @@ class MuseumApp {
         : `【本地离线模式】未在本地 ${this.museum?.totalCatalogLabel || ""} 藏品名录中找到「${q}」，可换关键词或点顶部切换至「API」问 Gemini 4。`;
     }
 
-    this.appendArtworkChat(chatKey, {
+    const modelMsg = this.conversation.append(chatKey, {
       role: "model",
       text: reply,
       source: "local",
+      status: "done",
       visualMatches: mpMatches.length ? mpMatches : undefined,
-      retryPhotoB64: photoB64 || "",
     });
+    if (modelMsg && photoB64) {
+      this.conversation.setPhoto(modelMsg.id, photoB64);
+    }
     return { ok: true, answer: reply };
+  }
+
+  #collectHistoryPhotos(ctxTurns) {
+    const historyPhotos = {};
+    for (const turn of ctxTurns) {
+      if (turn.imageId) {
+        const b64 = this.conversation.getPhoto(turn.imageId);
+        if (b64) historyPhotos[turn.imageId] = b64;
+      }
+    }
+    return historyPhotos;
   }
 
   async askTypedWithPhoto(question, photoB64 = "", artwork = null, { preferMatchedChatKey = false } = {}) {
@@ -1103,7 +1145,6 @@ class MuseumApp {
     const art = artwork || this.walkStage.getActiveArtwork() || this.currentArtwork;
     const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
     const chatKey = art?.id || `room-${room?.room || this.museum?.defaultRoom || "0"}`;
-    const history = this.getArtworkChat(chatKey);
 
     const userText =
       (question || "").trim() ||
@@ -1111,14 +1152,142 @@ class MuseumApp {
         ? "Identify this artwork and show me 2 details to inspect right now."
         : "请识别照片中的作品，告诉我最值得看的两处细节。");
 
+    const ctxTurns = this.conversation.buildModelContext(chatKey);
+    const historyPhotos = this.#collectHistoryPhotos(ctxTurns);
+    const thumb = photoB64 ? await makeJpegThumb(photoB64, 64) : "";
+    if ((this.museum?.id || "") !== opMuseumId) {
+      return { ok: false, error: "已切换博物馆，忽略旧回复" };
+    }
+
+    const userMsg = this.conversation.append(chatKey, {
+      role: "user",
+      text: userText,
+      source: "text",
+      status: "done",
+      hasImage: Boolean(photoB64),
+      thumb,
+    });
+    if (userMsg && photoB64) {
+      this.conversation.setPhoto(userMsg.id, photoB64);
+    }
+    const modelMsg = this.conversation.append(chatKey, {
+      role: "model",
+      text: "",
+      source: "text",
+      status: "pending",
+    });
+
     const res = await askSnapQuestion({
       prefs: this.prefs,
       room,
       artwork: art,
       roomArtworks: peers,
       museumConfig: this.museum,
-      history,
+      history: ctxTurns,
+      historyPhotos,
       question: userText,
+      jpegBase64: photoB64,
+    });
+
+    if ((this.museum?.id || "") !== opMuseumId) {
+      return {
+        ok: false,
+        error: "已切换博物馆，忽略旧回复",
+        userMsgId: userMsg?.id,
+        modelMsgId: modelMsg?.id,
+      };
+    }
+
+    if (res.ok) {
+      const matchedArt = res.matchedArtworkId
+        ? this.catalog.getMasterpieceById(res.matchedArtworkId)
+        : null;
+      const destArt = preferMatchedChatKey && matchedArt ? matchedArt : art;
+      if (modelMsg) {
+        this.conversation.update(chatKey, modelMsg.id, {
+          text: res.answer,
+          status: "done",
+          matchedArtworkId: res.matchedArtworkId || "",
+        });
+      }
+      this.#logQa(userText, res.answer, destArt);
+      if (preferMatchedChatKey && matchedArt?.id && matchedArt.id !== chatKey && userMsg && modelMsg) {
+        this.conversation.move(chatKey, [userMsg.id, modelMsg.id], matchedArt.id);
+      }
+      return {
+        ...res,
+        matchedArtwork: matchedArt,
+        userMsgId: userMsg?.id,
+        modelMsgId: modelMsg?.id,
+      };
+    }
+
+    if (modelMsg) {
+      this.conversation.update(chatKey, modelMsg.id, {
+        status: "error",
+        error: res.error || "请求失败，请重试。",
+        errorCode: res.code || "ERROR",
+      });
+    }
+    return {
+      ...res,
+      userMsgId: userMsg?.id,
+      modelMsgId: modelMsg?.id,
+    };
+  }
+
+  async retryChatMessage(chatKey, modelMsgId) {
+    const list = this.conversation.list(chatKey);
+    const idx = list.findIndex((m) => m.id === modelMsgId);
+    if (idx < 0) return { ok: false, error: "找不到原消息" };
+    let userMsg = null;
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      if (list[i].role === "user") {
+        userMsg = list[i];
+        break;
+      }
+    }
+    if (!userMsg) return { ok: false, error: "找不到对应的提问" };
+
+    const photoB64 = userMsg.hasImage ? this.conversation.getPhoto(userMsg.id) : "";
+    if (userMsg.hasImage && !photoB64) {
+      this.conversation.update(chatKey, modelMsgId, {
+        status: "error",
+        error: "照片已不在内存，请重新选图后再发。",
+        errorCode: "NO_PHOTO",
+      });
+      return { ok: false, error: "照片已不在内存，请重新选图后再发。" };
+    }
+
+    const opMuseumId = this.museum?.id || "";
+    const laterIds = list.slice(idx).map((m) => m.id);
+    const ctxTurns = this.conversation.buildModelContext(chatKey, {
+      excludeIds: [userMsg.id, ...laterIds],
+    });
+    const historyPhotos = this.#collectHistoryPhotos(ctxTurns);
+    this.conversation.update(chatKey, modelMsgId, {
+      status: "pending",
+      text: "",
+      error: "",
+      errorCode: "",
+    });
+
+    const room = this.positioning.getRoom();
+    const art =
+      this.catalog.getMasterpieceById(chatKey) ||
+      this.walkStage.getActiveArtwork() ||
+      this.currentArtwork;
+    const peers = room ? this.catalog.getMasterpiecesInRoom(room.room) : [];
+
+    const res = await askSnapQuestion({
+      prefs: this.prefs,
+      room,
+      artwork: art,
+      roomArtworks: peers,
+      museumConfig: this.museum,
+      history: ctxTurns,
+      historyPhotos,
+      question: userMsg.text,
       jpegBase64: photoB64,
     });
 
@@ -1127,27 +1296,21 @@ class MuseumApp {
     }
 
     if (res.ok) {
-      const matchedArt = res.matchedArtworkId
-        ? this.catalog.getMasterpieceById(res.matchedArtworkId)
-        : null;
-      const destChatKey = preferMatchedChatKey && matchedArt?.id ? matchedArt.id : chatKey;
-      const destArt = preferMatchedChatKey && matchedArt ? matchedArt : art;
-      this.appendArtworkChat(destChatKey, {
-        role: "user",
-        text: userText,
-        hasImage: Boolean(photoB64),
-        source: "api",
-      });
-      this.appendArtworkChat(destChatKey, {
-        role: "model",
+      this.conversation.update(chatKey, modelMsgId, {
         text: res.answer,
-        source: "api",
+        status: "done",
         matchedArtworkId: res.matchedArtworkId || "",
       });
-      this.#logQa(userText, res.answer, destArt);
-      return { ...res, matchedArtwork: matchedArt };
+      this.#logQa(userMsg.text, res.answer, art);
+      return { ...res, userMsgId: userMsg.id, modelMsgId };
     }
-    return res;
+
+    this.conversation.update(chatKey, modelMsgId, {
+      status: "error",
+      error: res.error || "请求失败，请重试。",
+      errorCode: res.code || "ERROR",
+    });
+    return { ...res, userMsgId: userMsg.id, modelMsgId };
   }
 
   /* ---------- Gentle GPS Suggestion Banner ---------- */

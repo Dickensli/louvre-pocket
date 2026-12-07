@@ -278,13 +278,13 @@ async def handle_snap(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "Field 'history' must be a list"}, status=400, headers=headers)
 
     history = []
-    for turn in (raw_history or [])[-6:]:
+    for turn in (raw_history or [])[-16:]:
         if not isinstance(turn, dict):
             continue
         role = turn.get("role")
         parts = turn.get("parts")
         if role in ("user", "model") and isinstance(parts, list) and parts and isinstance(parts[0], dict):
-            txt = str(parts[0].get("text") or "").strip()[:800]
+            txt = str(parts[0].get("text") or "").strip()[:1200]
             if txt:
                 history.append({"role": role, "parts": [{"text": txt}]})
 
@@ -293,48 +293,90 @@ async def handle_snap(request: web.Request) -> web.Response:
 
     upstream_body = {
         "contents": [*history, {"role": "user", "parts": user_parts}],
-        "generationConfig": {"temperature": 0.65, "maxOutputTokens": 560},
+        "generationConfig": {
+            "maxOutputTokens": 4096,
+            "thinkingConfig": {"thinkingLevel": "low"},
+        },
     }
     if sys_inst:
         upstream_body["systemInstruction"] = {"parts": [{"text": sys_inst}]}
 
     url = f"{PUBLIC_GEMINI_HTTP}/{urllib.parse.quote(SNAP_MODEL)}:generateContent"
-    timeout = ClientTimeout(total=20)
+    timeout = ClientTimeout(total=45)
+    retried_400 = False
+    retried_max = False
     try:
         async with ClientSession(timeout=timeout) as session:
-            async with session.post(
-                url,
-                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-                json=upstream_body,
-            ) as resp:
-                if resp.status != 200:
-                    LOGGER.warning("Upstream /api/snap error status=%s", resp.status)
-                    return web.json_response(
-                        {"ok": False, "error": f"Upstream returned {resp.status}"},
-                        status=502,
-                        headers=headers,
-                    )
-                data = await resp.json()
-                if not isinstance(data, dict):
-                    return web.json_response(
-                        {"ok": False, "error": "Invalid upstream response"},
-                        status=502,
-                        headers=headers,
-                    )
-                candidates = data.get("candidates")
-                if not isinstance(candidates, list):
-                    candidates = []
-                first_cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
-                content = first_cand.get("content")
-                parts = content.get("parts") if isinstance(content, dict) else []
-                if not isinstance(parts, list):
-                    parts = []
-                answer = "".join(
-                    p.get("text", "")
-                    for p in parts
-                    if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
-                ).strip()
-                return web.json_response({"ok": True, "answer": answer}, headers=headers)
+            for _attempt in range(3):
+                async with session.post(
+                    url,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                    json=upstream_body,
+                ) as resp:
+                    if resp.status == 400 and not retried_400:
+                        retried_400 = True
+                        upstream_body["generationConfig"] = {"maxOutputTokens": 8192}
+                        continue
+                    if resp.status != 200:
+                        LOGGER.warning("Upstream /api/snap error status=%s", resp.status)
+                        return web.json_response(
+                            {"ok": False, "error": f"Upstream returned {resp.status}"},
+                            status=502,
+                            headers=headers,
+                        )
+                    data = await resp.json()
+                    if not isinstance(data, dict):
+                        return web.json_response(
+                            {"ok": False, "error": "Invalid upstream response"},
+                            status=502,
+                            headers=headers,
+                        )
+                    candidates = data.get("candidates")
+                    if not isinstance(candidates, list):
+                        candidates = []
+                    first_cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+                    finish_reason = str(first_cand.get("finishReason") or "")
+                    pf = data.get("promptFeedback")
+                    block_reason = str(pf.get("blockReason") or "") if isinstance(pf, dict) else ""
+                    content = first_cand.get("content")
+                    parts = content.get("parts") if isinstance(content, dict) else []
+                    if not isinstance(parts, list):
+                        parts = []
+                    answer = "".join(
+                        p.get("text", "")
+                        for p in parts
+                        if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+                    ).strip()
+                    if not answer and finish_reason == "MAX_TOKENS" and not retried_max:
+                        retried_max = True
+                        upstream_body["generationConfig"]["maxOutputTokens"] = 16384
+                        continue
+                    if not answer:
+                        if block_reason:
+                            return web.json_response(
+                                {
+                                    "ok": False,
+                                    "code": "BLOCKED",
+                                    "error": f"内容被安全策略拦截（{block_reason}），请换个问法。",
+                                },
+                                status=502,
+                                headers=headers,
+                            )
+                        return web.json_response(
+                            {
+                                "ok": False,
+                                "code": "EMPTY",
+                                "error": f"模型没有给出文字回复（{finish_reason or 'EMPTY'}），请重试或换个问法。",
+                            },
+                            status=502,
+                            headers=headers,
+                        )
+                    return web.json_response({"ok": True, "answer": answer}, headers=headers)
+            return web.json_response(
+                {"ok": False, "code": "EMPTY", "error": "模型没有给出文字回复（EMPTY），请重试或换个问法。"},
+                status=502,
+                headers=headers,
+            )
     except asyncio.TimeoutError:
         return web.json_response({"ok": False, "error": "Upstream request timed out"}, status=504, headers=headers)
     except (ClientError, ValueError):

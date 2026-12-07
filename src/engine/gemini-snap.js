@@ -6,6 +6,7 @@
  * - Per-artwork multi-turn conversation history (cleanly separated across artworks!)
  * - Single or multiple captured JPEG camera snapshots / gallery uploads
  * - Optional in-room artwork identification from a snapped photo
+ * - Explicit thinkingConfig + generous output budget + 400 / MAX_TOKENS retry ladder
  */
 
 import {
@@ -13,28 +14,37 @@ import {
   resolveSnapHttpConfig,
 } from "./transport.js";
 
-export async function askSnapQuestion({
+const CALL_TIMEOUT_MS = 45000;
+
+function maskSecrets(text) {
+  return String(text || "")
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, "AIza***")
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1***");
+}
+
+export function stripMarkdownLite(text) {
+  let s = String(text || "").replace(/\r\n/g, "\n");
+  s = s.replace(/^\s{0,3}#{1,6}\s+/gm, "");
+  s = s.replace(/\*\*(.+?)\*\*/g, "$1");
+  s = s.replace(/__(.+?)__/g, "$1");
+  s = s.replace(/`([^`]+)`/g, "$1");
+  s = s.replace(/^\s*[-*•]\s+/gm, "");
+  return s.trim();
+}
+
+export function buildSnapRequest({
   prefs,
   room,
   artwork,
   roomArtworks = [],
   museumConfig = null,
   history = [],
+  historyPhotos = {},
   question,
   imagesBase64 = [],
   jpegBase64 = "",
 }) {
-  if (prefs.offlineLock) {
-    return {
-      ok: false,
-      error: "当前处于纯离线锁模式。可直接点本作品下方的离线追问芯片，或关闭离线锁后再发 AI 提问。",
-    };
-  }
   const cfg = resolveSnapHttpConfig(prefs);
-  if (!cfg.ready) {
-    return { ok: false, error: cfg.error };
-  }
-
   const photos = Array.isArray(imagesBase64) ? imagesBase64.filter(Boolean) : [];
   if (jpegBase64 && !photos.includes(jpegBase64)) {
     photos.unshift(jpegBase64);
@@ -52,98 +62,333 @@ export async function askSnapQuestion({
     museumConfig,
   });
 
-  // Keep last 6 turns of THIS artwork's isolated chat history
-  const recentHistory = (Array.isArray(history) ? history : [])
-    .slice(-6)
-    .filter((h) => h && (h.role === "user" || h.role === "model") && h.text)
-    .map((h) => ({
-      role: h.role,
-      parts: [{ text: String(h.text).slice(0, 800) }],
-    }));
+  const rawTurns = (Array.isArray(history) ? history : [])
+    .slice(-16)
+    .filter((h) => h && (h.role === "user" || h.role === "model"))
+    .map((h) => {
+      const txt =
+        typeof h.text === "string"
+          ? h.text
+          : typeof h.parts?.[0]?.text === "string"
+          ? h.parts[0].text
+          : "";
+      return {
+        role: h.role,
+        text: txt.trim().slice(0, 1200),
+        imageId: h.imageId || "",
+      };
+    })
+    .filter((h) => h.text);
 
-  let body;
   if (cfg.mode === "3p-bff") {
-    body = JSON.stringify({
-      prompt,
-      systemInstruction: systemText,
-      imageBase64: photos[0] || "",
-      imagesBase64: photos.slice(0, 3),
-      history: recentHistory,
-      room: room?.room || "",
-      artworkId: artwork?.id || "",
-      langMode: prefs.langMode || "zh",
-    });
-  } else {
-    const userParts = [];
-    for (const img of photos.slice(0, 3)) {
-      userParts.push({ inlineData: { mimeType: "image/jpeg", data: img } });
-    }
-    userParts.push({ text: prompt });
-
-    body = JSON.stringify({
-      systemInstruction: { parts: [{ text: systemText }] },
-      contents: [...recentHistory, { role: "user", parts: userParts }],
-      generationConfig: {
-        temperature: 0.65,
-        maxOutputTokens: 560,
+    const bffHistory = rawTurns.map((h) => ({
+      role: h.role,
+      parts: [{ text: h.text }],
+    }));
+    return {
+      url: cfg.url,
+      headers: cfg.headers,
+      body: {
+        prompt,
+        systemInstruction: systemText,
+        imageBase64: photos[0] || "",
+        imagesBase64: photos.slice(0, 3),
+        history: bffHistory,
+        room: room?.room || "",
+        artworkId: artwork?.id || "",
+        langMode: prefs.langMode || "zh",
       },
-    });
+    };
   }
 
+  // Re-attach at most one photo from the most recent history turn that still has its RAM photo.
+  let attachTurnIdx = -1;
+  for (let i = rawTurns.length - 1; i >= 0; i -= 1) {
+    const id = rawTurns[i].imageId;
+    if (id && historyPhotos && historyPhotos[id]) {
+      attachTurnIdx = i;
+      break;
+    }
+  }
+
+  const contents = rawTurns.map((h, idx) => {
+    const parts = [];
+    if (idx === attachTurnIdx) {
+      parts.push({ inlineData: { mimeType: "image/jpeg", data: historyPhotos[h.imageId] } });
+    }
+    parts.push({ text: h.text });
+    return { role: h.role, parts };
+  });
+
+  const userParts = [];
+  for (const img of photos.slice(0, 3)) {
+    userParts.push({ inlineData: { mimeType: "image/jpeg", data: img } });
+  }
+  userParts.push({ text: prompt });
+  contents.push({ role: "user", parts: userParts });
+
+  return {
+    url: cfg.url,
+    headers: cfg.headers,
+    body: {
+      systemInstruction: { parts: [{ text: systemText }] },
+      contents,
+      generationConfig: {
+        maxOutputTokens: 4096,
+        thinkingConfig: { thinkingLevel: "low" },
+      },
+    },
+  };
+}
+
+async function postJsonWithTimeout(url, headers, bodyObj) {
   const ctrl = new AbortController();
-  const timer = window.setTimeout(() => ctrl.abort(), 20000);
+  const timer = window.setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
   try {
-    const resp = await fetch(cfg.url, {
+    const resp = await fetch(url, {
       method: "POST",
-      headers: cfg.headers,
-      body,
+      headers,
+      body: JSON.stringify(bodyObj),
       signal: ctrl.signal,
     });
     window.clearTimeout(timer);
-
-    const ct = resp.headers.get("content-type") || "";
-    if (!resp.ok || !ct.includes("application/json")) {
-      return {
-        ok: false,
-        error: ct.includes("text/html")
-          ? "请求被博物馆 Wi-Fi 认证页拦截，已回退离线模式。"
-          : `提问请求失败 (${resp.status})，可直接使用离线讲解与追问芯片。`,
-      };
-    }
-    const data = await resp.json();
-    const answer =
-      data.answer ||
-      data.candidates?.[0]?.content?.parts
-        ?.filter((p) => !p.thought && p.text)
-        ?.map((p) => p.text)
-        .join("")
-        .trim() ||
-      "";
-    if (!answer) {
-      return { ok: false, error: "未收到有效回复，请稍后重试。" };
-    }
-
-    // Attempt lightweight match against current room artworks if user snapped a photo to identify
-    let matchedArtworkId = data.matchedArtworkId || "";
-    if (!matchedArtworkId && roomArtworks.length > 0 && photos.length > 0) {
-      const lower = answer.toLowerCase();
-      const hit = roomArtworks.find(
-        (a) =>
-          (a.titleZh && answer.includes(a.titleZh)) ||
-          (a.titleEn && a.titleEn.length > 4 && lower.includes(a.titleEn.toLowerCase()))
-      );
-      if (hit) matchedArtworkId = hit.id;
-    }
-
-    return { ok: true, answer, matchedArtworkId };
+    return resp;
   } catch (err) {
     window.clearTimeout(timer);
+    throw err;
+  }
+}
+
+function mapHttpError(status, apiMsg, modelName) {
+  const cleanMsg = maskSecrets(apiMsg).slice(0, 160);
+  if (status === 400) {
+    return {
+      ok: false,
+      code: "HTTP_400",
+      error: `请求被拒绝（400）：${cleanMsg || "参数格式错误"}`,
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      ok: false,
+      code: "AUTH",
+      error: `API Key 无效或没有权限（${status}），请到 ⚙️ 设置检查 Key。`,
+    };
+  }
+  if (status === 404) {
+    return {
+      ok: false,
+      code: "NOT_FOUND",
+      error: `找不到模型「${modelName}」（404），请到 ⚙️ 设置检查文字模型名称。`,
+    };
+  }
+  if (status === 429) {
+    return {
+      ok: false,
+      code: "RATE_LIMIT",
+      error: "请求太频繁或额度用完（429），稍后再试。",
+    };
+  }
+  return {
+    ok: false,
+    code: "SERVER",
+    error: `Gemini 服务暂时出错（${status}），请重试。`,
+  };
+}
+
+function extractAnswerAndMeta(data) {
+  if (typeof data?.answer === "string" && data.answer.trim()) {
+    return {
+      answer: stripMarkdownLite(data.answer),
+      finishReason: "STOP",
+      blockReason: "",
+    };
+  }
+  const cand = data?.candidates?.[0] || {};
+  const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
+  const rawText = parts
+    .filter((p) => p && !p.thought && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("")
+    .trim();
+  return {
+    answer: rawText ? stripMarkdownLite(rawText) : "",
+    finishReason: cand?.finishReason || "",
+    blockReason: data?.promptFeedback?.blockReason || "",
+  };
+}
+
+export async function askSnapQuestion({
+  prefs,
+  room,
+  artwork,
+  roomArtworks = [],
+  museumConfig = null,
+  history = [],
+  historyPhotos = {},
+  question,
+  imagesBase64 = [],
+  jpegBase64 = "",
+}) {
+  if (prefs.offlineLock) {
+    return {
+      ok: false,
+      code: "OFFLINE_LOCK",
+      error: "当前处于纯离线锁模式。可直接点本作品下方的离线追问芯片，或关闭离线锁后再发 AI 提问。",
+    };
+  }
+  const cfg = resolveSnapHttpConfig(prefs);
+  if (!cfg.ready) {
+    return {
+      ok: false,
+      code: "NO_KEY",
+      error: "还没有填 Gemini API Key：点右上角 ⚙️ 设置粘贴后再试。",
+    };
+  }
+
+  const photos = Array.isArray(imagesBase64) ? imagesBase64.filter(Boolean) : [];
+  if (jpegBase64 && !photos.includes(jpegBase64)) {
+    photos.unshift(jpegBase64);
+  }
+
+  const req = buildSnapRequest({
+    prefs,
+    room,
+    artwork,
+    roomArtworks,
+    museumConfig,
+    history,
+    historyPhotos,
+    question,
+    imagesBase64: photos,
+  });
+
+  const modelName = prefs.snapModelName || "gemini-4-hydrogen";
+  let currentBody = req.body;
+  let calls = 0;
+  let retried400 = false;
+  let retriedMaxTokens = false;
+
+  try {
+    while (calls < 3) {
+      calls += 1;
+      const resp = await postJsonWithTimeout(req.url, req.headers, currentBody);
+      const ct = (resp.headers.get("content-type") || "").toLowerCase();
+
+      if (ct.includes("text/html")) {
+        return {
+          ok: false,
+          code: "CAPTIVE_PORTAL",
+          error: "请求被 Wi‑Fi 认证页拦截，请先完成认证或改用流量。",
+        };
+      }
+
+      if (!resp.ok) {
+        let errJson = null;
+        if (ct.includes("application/json")) {
+          errJson = await resp.json().catch(() => null);
+        }
+        const apiMsg = errJson?.error?.message || errJson?.error || "";
+
+        if (cfg.mode === "3p-direct" && resp.status === 400 && !retried400 && calls < 3) {
+          retried400 = true;
+          currentBody = {
+            ...currentBody,
+            generationConfig: { maxOutputTokens: 8192 },
+          };
+          continue;
+        }
+
+        if (cfg.mode === "3p-bff") {
+          if (resp.status === 504) {
+            return {
+              ok: false,
+              code: "TIMEOUT",
+              error: "等了 45 秒还没有回复（信号弱或服务繁忙），请重试。",
+            };
+          }
+          if (errJson?.code === "EMPTY" || errJson?.code === "BLOCKED") {
+            return {
+              ok: false,
+              code: errJson.code,
+              error: maskSecrets(errJson.error || "模型没有给出文字回复，请重试。"),
+            };
+          }
+        }
+        return mapHttpError(resp.status, apiMsg, modelName);
+      }
+
+      if (!ct.includes("application/json")) {
+        return {
+          ok: false,
+          code: "SERVER",
+          error: `Gemini 服务返回了非 JSON 响应（${resp.status}），请重试。`,
+        };
+      }
+
+      const data = await resp.json();
+      if (data && data.ok === false) {
+        return {
+          ok: false,
+          code: data.code || "SERVER",
+          error: maskSecrets(data.error || "请求失败，请重试。"),
+        };
+      }
+
+      const { answer, finishReason, blockReason } = extractAnswerAndMeta(data);
+      if (!answer) {
+        if (
+          cfg.mode === "3p-direct" &&
+          finishReason === "MAX_TOKENS" &&
+          !retriedMaxTokens &&
+          calls < 3
+        ) {
+          retriedMaxTokens = true;
+          const nextGenCfg = { ...(currentBody.generationConfig || {}), maxOutputTokens: 16384 };
+          currentBody = { ...currentBody, generationConfig: nextGenCfg };
+          continue;
+        }
+        if (blockReason) {
+          return {
+            ok: false,
+            code: "BLOCKED",
+            error: `内容被安全策略拦截（${blockReason}），请换个问法。`,
+          };
+        }
+        return {
+          ok: false,
+          code: "EMPTY",
+          error: `模型没有给出文字回复（${finishReason || "EMPTY"}），请重试或换个问法。`,
+        };
+      }
+
+      let matchedArtworkId = data.matchedArtworkId || "";
+      if (!matchedArtworkId && roomArtworks.length > 0 && photos.length > 0) {
+        const lower = answer.toLowerCase();
+        const hit = roomArtworks.find(
+          (a) =>
+            (a.titleZh && answer.includes(a.titleZh)) ||
+            (a.titleEn && a.titleEn.length > 4 && lower.includes(a.titleEn.toLowerCase()))
+        );
+        if (hit) matchedArtworkId = hit.id;
+      }
+
+      return { ok: true, answer, matchedArtworkId };
+    }
+
+    return {
+      ok: false,
+      code: "EMPTY",
+      error: "模型没有给出文字回复（EMPTY），请重试或换个问法。",
+    };
+  } catch (err) {
     const timedOut = err && err.name === "AbortError";
     return {
       ok: false,
+      code: timedOut ? "TIMEOUT" : "NETWORK",
       error: timedOut
-        ? "展厅信号太弱导致请求超时，已自动保持离线讲解可用。"
-        : "网络连接中断，已自动保持离线讲解可用。",
+        ? "等了 45 秒还没有回复（信号弱或服务繁忙），请重试。"
+        : "网络连接中断，请检查网络后重试。",
     };
   }
 }

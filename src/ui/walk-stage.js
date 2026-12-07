@@ -50,10 +50,25 @@ export class WalkStageView {
     this.liveEpoch = 0;
     this.cameraEpoch = 0;
 
-    // Live streaming state rendered directly inside the unified overlay feed
-    this.liveSubtitle = "";
-    this.liveUserText = "";
+    // Live status line rendered at the top of the unified overlay feed
+    this.liveStatusText = "";
     this.thinkingActive = false;
+    this.feedEl = null;
+    this.lastRenderedChatKey = "";
+
+    // Persistent dock element refs (built once, patched in place)
+    this.dockBuilt = false;
+    this.attachRowEl = null;
+    this.attachThumbEl = null;
+    this.attachHintEl = null;
+    this.attachIdentifyBtn = null;
+    this.cameraBtnEl = null;
+    this.albumBtnEl = null;
+    this.fileInputEl = null;
+    this.inputEl = null;
+    this.asrBtnEl = null;
+    this.sendBtnEl = null;
+    this.liveBtnEl = null;
 
     // Persistent video element so DOM refreshes don't interrupt camera stream
     this.videoEl = el("video", {
@@ -63,6 +78,34 @@ export class WalkStageView {
       playsinline: true,
     });
     this.ctx.camera.attachVideo(this.videoEl);
+
+    if (this.ctx.conversation) {
+      this.ctx.conversation.addEventListener("change", (ev) => {
+        const { chatKey, kind, msg } = ev.detail || {};
+        if (kind === "reset") {
+          this.renderChatSheet();
+          return;
+        }
+        const activeKey = this.getActiveChatKey();
+        if (chatKey && chatKey !== activeKey) return;
+        if (kind === "update" && this.chatOpen && msg && this.feedEl) {
+          const existing = this.feedEl.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+          if (existing) {
+            const wasNearBottom =
+              this.feedEl.scrollHeight - this.feedEl.scrollTop - this.feedEl.clientHeight < 80;
+            existing.replaceWith(this.#buildBubble(msg, activeKey));
+            if (wasNearBottom) {
+              this.feedEl.scrollTop = this.feedEl.scrollHeight;
+            }
+            return;
+          }
+        }
+        if (kind === "append" && !this.chatOpen) {
+          this.chatOpen = true;
+        }
+        this.renderChatSheet({ stickToBottom: kind === "append" && msg?.role === "user" });
+      });
+    }
 
     this.#bindDockSwipeGesture();
   }
@@ -99,8 +142,6 @@ export class WalkStageView {
     this.activeHotspotIdx = 0;
     this.openQaIdx.clear();
     this.pendingPhotoB64 = "";
-    this.liveSubtitle = "";
-    this.liveUserText = "";
     this.render();
   }
 
@@ -143,8 +184,6 @@ export class WalkStageView {
     this.openQaIdx.clear();
     this.routeCueExpanded = false;
     this.pendingPhotoB64 = "";
-    this.liveSubtitle = "";
-    this.liveUserText = "";
     this.render();
   }
 
@@ -191,15 +230,8 @@ export class WalkStageView {
     this.renderChatSheet();
   }
 
-  setLiveSubtitle(text) {
-    this.liveSubtitle = text;
-    if (text && !this.chatOpen) this.chatOpen = true;
-    this.renderChatSheet();
-  }
-
-  setLiveUserText(text) {
-    this.liveUserText = text;
-    if (text && !this.chatOpen) this.chatOpen = true;
+  setLiveStatus(text) {
+    this.liveStatusText = text || "";
     this.renderChatSheet();
   }
 
@@ -297,12 +329,6 @@ export class WalkStageView {
       return false;
     }
 
-    // Seed existing per-artwork chat history into Gemini 4 Live so conversation continues smoothly!
-    const history = this.ctx.getArtworkChat(this.getActiveChatKey());
-    if (history.length) {
-      this.ctx.live.seedConversationHistory(history);
-    }
-
     // Automatically open hands-free continuous mic (no press-and-hold needed!)
     const micOk = skipMic ? false : await this.ctx.live.startMic({ muted: false });
     if (myEpoch !== this.liveEpoch) {
@@ -313,7 +339,7 @@ export class WalkStageView {
       this.ctx.live.disconnect();
       return false;
     }
-    this.liveSubtitle = micOk
+    this.liveStatusText = micOk
       ? this.ctx.getPrefs().langMode === "en"
         ? "Hands-free Live is ON — just speak, type, or snap a photo anytime."
         : "Gemini 4 Live 自由对话已开启——直接开口说话即可，也能随时打字或开左下角 📷 给我看画。"
@@ -329,8 +355,8 @@ export class WalkStageView {
     this.liveEpoch += 1;
     this.liveActive = false;
     this.thinkingActive = false;
-    this.liveSubtitle = "";
-    this.liveUserText = "";
+    this.liveStatusText = "";
+    this.ctx.liveTracker.finalizeAll();
     this.ctx.live.disconnect();
     this.renderChatSheet();
     this.renderDock();
@@ -435,8 +461,6 @@ export class WalkStageView {
           this.ctx.onArtworkFocus(this.getActiveArtwork());
         }
         if (hadFocusedCatalog || this.selectedArtworkId !== prevSelectedId) {
-          this.liveSubtitle = "";
-          this.liveUserText = "";
           this.renderChatSheet();
           this.renderDock();
         }
@@ -668,8 +692,6 @@ export class WalkStageView {
                     this.activeHotspotIdx = 0;
                     this.openQaIdx.clear();
                     this.pendingPhotoB64 = "";
-                    this.liveSubtitle = "";
-                    this.liveUserText = "";
                     this.ctx.onArtworkFocus(art);
                     this.#renderArtworkSection(host, room, allRoomArts, langMode, isClosed);
                     this.renderChatSheet();
@@ -1040,21 +1062,30 @@ export class WalkStageView {
 
   /* ---------- Slide-Up Unified Conversation & Camera Overlay ---------- */
 
-  renderChatSheet() {
+  renderChatSheet({ stickToBottom = false } = {}) {
     if (!this.sheetEl) return;
-    clear(this.sheetEl);
-    this.sheetEl.classList.toggle("is-open", this.chatOpen);
 
     const art = this.getActiveArtwork();
     const room = this.ctx.positioning.getRoom();
     const chatKey = this.getActiveChatKey();
     const history = this.ctx.getArtworkChat(chatKey);
     const prefs = this.ctx.getPrefs();
-    const audioLang = prefs.langMode === "en" ? "en" : "zh";
     const artLabel = art ? art.titleZh || art.titleEn : `Salle ${room?.room || ""}`;
+
+    const hadFeed = Boolean(this.feedEl && this.feedEl.isConnected);
+    const prevScrollTop = hadFeed ? this.feedEl.scrollTop : 0;
+    const wasNearBottom = hadFeed
+      ? this.feedEl.scrollHeight - this.feedEl.scrollTop - this.feedEl.clientHeight < 80
+      : true;
+    const keyChanged = chatKey !== this.lastRenderedChatKey;
+    this.lastRenderedChatKey = chatKey;
+
+    clear(this.sheetEl);
+    this.sheetEl.classList.toggle("is-open", this.chatOpen);
 
     // Collapsed Peek Handle Bar (Swipe UP or tap to expand!)
     if (!this.chatOpen) {
+      this.feedEl = null;
       const peek = el(
         "button",
         {
@@ -1148,8 +1179,16 @@ export class WalkStageView {
 
     // Unified Scrolling Transcript Feed (Text/ASR + Photo + Local Match + Live Voice!)
     const feed = el("div", { class: "chat-sheet-feed" });
+    this.feedEl = feed;
 
-    if (!history.length && !this.liveSubtitle && !this.liveUserText) {
+    if (this.liveActive && this.liveStatusText) {
+      feed.appendChild(el("div", { class: "chat-live-status", text: this.liveStatusText }));
+    }
+    if (this.liveActive && this.thinkingActive) {
+      feed.appendChild(el("div", { class: "chat-live-status", text: "🧠 思考中…" }));
+    }
+
+    if (!history.length && !this.liveActive) {
       feed.appendChild(
         el("div", {
           class: "chat-empty-hint",
@@ -1162,126 +1201,192 @@ export class WalkStageView {
     }
 
     for (const msg of history) {
-      const bubbleChildren = [
-        el("div", {
-          class: "chat-bubble-meta",
-          text: `${msg.role === "user" ? "你" : msg.source === "local" ? "本地识图/搜索" : msg.source === "live" ? "Gemini 4 Live" : "Gemini 4"} · ${msg.time || ""}${msg.hasImage ? " · 📷 附图" : ""}`,
-        }),
-        el("div", { style: { whiteSpace: "pre-line" }, text: msg.text }),
-      ];
-
-      // Local or API visual recognition match cards (1-tap enter artwork main screen + fallback to API!)
-      if (Array.isArray(msg.visualMatches) && msg.visualMatches.length) {
-        const matchRow = el(
-          "div",
-          { class: "match-chip-list" },
-          msg.visualMatches.map((m) =>
-            el(
-              "button",
-              {
-                class: "pill-btn pill-btn-gold pill-btn-sm",
-                type: "button",
-                onClick: () => {
-                  const target = this.ctx.catalog.getMasterpieceById(m.id);
-                  if (target) {
-                    this.ctx.openArtwork(target);
-                    this.closeChatSheet();
-                  }
-                },
-              },
-              [`🎯 进入《${m.title}》(${m.room}室 · ${m.confidencePct}%)`]
-            )
-          )
-        );
-        bubbleChildren.push(matchRow);
-
-        if (msg.retryPhotoB64 && msg.source === "local") {
-          bubbleChildren.push(
-            el(
-              "button",
-              {
-                class: "pill-btn pill-btn-sm pill-btn-ghost",
-                type: "button",
-                style: { marginTop: "6px" },
-                onClick: async () => {
-                  this.ctx.updatePrefs({ execMode: "api", offlineLock: false });
-                  await this.#identifyPhoto(msg.retryPhotoB64, { forceApi: true });
-                },
-              },
-              ["☁️ 没认对？切 API 重新识图"]
-            )
-          );
-        }
-      } else if (msg.matchedArtworkId && msg.matchedArtworkId !== art?.id) {
-        const target = this.ctx.catalog.getMasterpieceById(msg.matchedArtworkId);
-        if (target) {
-          bubbleChildren.push(
-            el(
-              "button",
-              {
-                class: "pill-btn pill-btn-gold pill-btn-sm",
-                type: "button",
-                style: { marginTop: "6px" },
-                onClick: () => {
-                  this.ctx.openArtwork(target);
-                  this.closeChatSheet();
-                },
-              },
-              [`🎯 进入《${target.titleZh || target.titleEn}》主界面`]
-            )
-          );
-        }
-      }
-
-      if (msg.role === "model" && msg.source !== "live") {
-        bubbleChildren.push(
-          el(
-            "button",
-            {
-              class: "pill-btn pill-btn-sm",
-              type: "button",
-              style: { marginTop: "6px" },
-              onClick: () => this.ctx.audioPlayer.speakText(artLabel, msg.text, audioLang),
-            },
-            ["🔊 朗读"]
-          )
-        );
-      }
-
-      feed.appendChild(
-        el(
-          "div",
-          { class: `chat-bubble ${msg.role === "user" ? "chat-bubble-user" : "chat-bubble-model"}` },
-          bubbleChildren
-        )
-      );
-    }
-
-    // Active Live Streaming Turn (appended live right inside the unified transcript!)
-    if (this.liveUserText) {
-      feed.appendChild(
-        el("div", { class: "chat-bubble chat-bubble-user chat-bubble-streaming" }, [
-          el("div", { class: "chat-bubble-meta", text: "你 · 实时语音识别中" }),
-          el("div", { text: this.liveUserText }),
-        ])
-      );
-    }
-    if (this.thinkingActive || this.liveSubtitle) {
-      feed.appendChild(
-        el("div", { class: "chat-bubble chat-bubble-model chat-bubble-streaming" }, [
-          el("div", {
-            class: "chat-bubble-meta",
-            text: this.thinkingActive ? "🧠 Gemini 4 Live · 思考中..." : "🎙️ Gemini 4 Live · 实时字幕",
-          }),
-          el("div", { text: this.liveSubtitle || "正在组织回答..." }),
-        ])
-      );
+      feed.appendChild(this.#buildBubble(msg, chatKey));
     }
 
     this.sheetEl.appendChild(feed);
     window.requestAnimationFrame(() => {
-      feed.scrollTop = feed.scrollHeight;
+      if (stickToBottom || wasNearBottom || !hadFeed || keyChanged) {
+        feed.scrollTop = feed.scrollHeight;
+      } else {
+        feed.scrollTop = prevScrollTop;
+      }
     });
+  }
+
+  #buildBubble(msg, chatKey) {
+    const art = this.getActiveArtwork();
+    const room = this.ctx.positioning.getRoom();
+    const prefs = this.ctx.getPrefs();
+    const audioLang = prefs.langMode === "en" ? "en" : "zh";
+    const artLabel = art ? art.titleZh || art.titleEn : `Salle ${room?.room || ""}`;
+
+    const sourceLabel =
+      msg.role === "user"
+        ? "你"
+        : msg.source === "local"
+        ? "本地识图/搜索"
+        : msg.source === "live"
+        ? "Gemini 4 Live"
+        : "Gemini 4";
+    const statusSuffix =
+      msg.status === "streaming"
+        ? msg.role === "user"
+          ? " · 语音识别中"
+          : " · 实时字幕"
+        : msg.status === "interrupted"
+        ? " · 已打断"
+        : "";
+    const metaText = `${sourceLabel} · ${msg.time || ""}${msg.hasImage ? " · 📷 附图" : ""}${statusSuffix}`;
+
+    const bubbleChildren = [el("div", { class: "chat-bubble-meta", text: metaText })];
+
+    if (msg.thumb) {
+      bubbleChildren.push(
+        el("img", { class: "chat-thumb", src: msg.thumb, alt: "附图缩略图" })
+      );
+    }
+
+    if (msg.status === "pending") {
+      bubbleChildren.push(el("div", { style: { whiteSpace: "pre-line" }, text: "思考中…" }));
+    } else if (msg.status === "error") {
+      bubbleChildren.push(
+        el("div", { style: { whiteSpace: "pre-line" }, text: msg.error || "请求失败，请重试。" })
+      );
+      const errBtns = [
+        el(
+          "button",
+          {
+            class: "pill-btn pill-btn-gold pill-btn-sm",
+            type: "button",
+            onClick: () => this.ctx.retryChatMessage(chatKey, msg.id),
+          },
+          ["重试"]
+        ),
+      ];
+      if (msg.errorCode === "NO_KEY" || msg.errorCode === "AUTH") {
+        errBtns.push(
+          el(
+            "button",
+            {
+              class: "pill-btn pill-btn-sm pill-btn-ghost",
+              type: "button",
+              onClick: () => this.ctx.openSettings(),
+            },
+            ["去设置"]
+          )
+        );
+      }
+      bubbleChildren.push(el("div", { class: "chat-error-actions" }, errBtns));
+    } else {
+      const bodyText = msg.status === "streaming" ? msg.text || "…" : msg.text;
+      bubbleChildren.push(el("div", { style: { whiteSpace: "pre-line" }, text: bodyText }));
+    }
+
+    if (Array.isArray(msg.visualMatches) && msg.visualMatches.length) {
+      const matchRow = el(
+        "div",
+        { class: "match-chip-list" },
+        msg.visualMatches.map((m) =>
+          el(
+            "button",
+            {
+              class: "pill-btn pill-btn-gold pill-btn-sm",
+              type: "button",
+              onClick: () => {
+                const target = this.ctx.catalog.getMasterpieceById(m.id);
+                if (target) {
+                  this.ctx.openArtwork(target);
+                  this.closeChatSheet();
+                }
+              },
+            },
+            [`🎯 进入《${m.title}》(${m.room}室 · ${m.confidencePct}%)`]
+          )
+        )
+      );
+      bubbleChildren.push(matchRow);
+
+      const retryPhoto = this.ctx.conversation?.getPhoto(msg.id);
+      if (retryPhoto && msg.source === "local") {
+        bubbleChildren.push(
+          el(
+            "button",
+            {
+              class: "pill-btn pill-btn-sm pill-btn-ghost",
+              type: "button",
+              style: { marginTop: "6px" },
+              onClick: async () => {
+                this.ctx.updatePrefs({ execMode: "api", offlineLock: false });
+                await this.#identifyPhoto(retryPhoto, { forceApi: true });
+              },
+            },
+            ["☁️ 没认对？切 API 重新识图"]
+          )
+        );
+      }
+    } else if (msg.matchedArtworkId && msg.matchedArtworkId !== art?.id) {
+      const target = this.ctx.catalog.getMasterpieceById(msg.matchedArtworkId);
+      if (target) {
+        bubbleChildren.push(
+          el(
+            "button",
+            {
+              class: "pill-btn pill-btn-gold pill-btn-sm",
+              type: "button",
+              style: { marginTop: "6px" },
+              onClick: () => {
+                this.ctx.openArtwork(target);
+                this.closeChatSheet();
+              },
+            },
+            [`🎯 进入《${target.titleZh || target.titleEn}》主界面`]
+          )
+        );
+      }
+    }
+
+    if (
+      msg.role === "model" &&
+      msg.source !== "live" &&
+      (msg.status === "done" || msg.status === "interrupted") &&
+      !msg.noCaption &&
+      msg.text
+    ) {
+      bubbleChildren.push(
+        el(
+          "button",
+          {
+            class: "pill-btn pill-btn-sm",
+            type: "button",
+            style: { marginTop: "6px" },
+            onClick: () => this.ctx.audioPlayer.speakText(artLabel, msg.text, audioLang),
+          },
+          ["🔊 朗读"]
+        )
+      );
+    }
+
+    const classes = [
+      "chat-bubble",
+      msg.role === "user" ? "chat-bubble-user" : "chat-bubble-model",
+      msg.status === "pending" ? "chat-bubble-pending" : "",
+      msg.status === "streaming" ? "chat-bubble-streaming" : "",
+      msg.status === "error" ? "chat-bubble-error" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    return el(
+      "div",
+      {
+        class: classes,
+        "data-msg-id": msg.id,
+        "data-role": msg.role,
+        "data-status": msg.status || "done",
+      },
+      bubbleChildren
+    );
   }
 
   #renderCompactCameraInSheet(room) {
@@ -1355,16 +1460,13 @@ export class WalkStageView {
             class: "pill-btn pill-btn-sm",
             type: "button",
             disabled: !camOn,
-            onClick: () => {
+            onClick: async () => {
               const b64 = this.ctx.camera.captureJpegBase64(768, 0.72);
               if (!b64) return;
               if (this.ctx.live.isConnected()) {
-                this.ctx.live.sendVideoFrame(b64);
-                showToast("已将高清画面发送给 Live，直接开口提问即可");
+                await this.ctx.sendLiveMessage({ text: "", photoB64: b64 });
               } else {
-                this.pendingPhotoB64 = b64;
-                showToast("已附在下方输入框，打字或语音发送即可");
-                this.renderDock();
+                this.attachPhoto(b64);
               }
             },
           },
@@ -1376,190 +1478,234 @@ export class WalkStageView {
 
   /* ---------- Persistent Unified Bottom Composer Bar ---------- */
 
-  renderDock() {
+  attachPhoto(b64) {
+    if (!b64) return;
+    this.pendingPhotoB64 = b64;
+    this.openChatSheet();
+    showToast("照片已就绪：可点「识图」识别作品，或直接提问");
+    this.renderDock();
+  }
+
+  #buildDockOnce() {
+    if (this.dockBuilt && this.dockEl.firstChild) return;
     clear(this.dockEl);
 
-    if (this.pendingPhotoB64) {
-      this.dockEl.appendChild(
-        el("div", { class: "composer-attach-row" }, [
-          el("img", {
-            class: "attach-thumb",
-            src: `data:image/jpeg;base64,${this.pendingPhotoB64}`,
-            alt: "待发送现场照片",
-          }),
-          el("span", {
-            class: "field-hint",
-            style: { margin: "0", flex: "1", color: "#E2C07A" },
-            text:
-              this.ctx.getPrefs().execMode === "local"
-                ? "已选照片：可直接点「识图」离线匹配作品"
-                : "已附带照片：打字或语音发送给 Gemini 4 图解",
-          }),
-          el(
-            "button",
-            {
-              class: "pill-btn pill-btn-gold pill-btn-sm",
-              type: "button",
-              disabled: this.asking,
-              onClick: async () => {
-                const b64 = this.pendingPhotoB64;
-                this.pendingPhotoB64 = "";
-                this.renderDock();
-                await this.#identifyPhoto(b64);
-              },
-            },
-            ["🔍 识图"]
-          ),
-          el(
-            "button",
-            {
-              class: "pill-btn pill-btn-sm",
-              type: "button",
-              onClick: () => {
-                this.pendingPhotoB64 = "";
-                this.renderDock();
-              },
-            },
-            ["✕"]
-          ),
-        ])
-      );
-    }
+    this.attachThumbEl = el("img", {
+      class: "attach-thumb",
+      src: "",
+      alt: "待发送现场照片",
+    });
+    this.attachHintEl = el("span", {
+      class: "field-hint",
+      style: { margin: "0", flex: "1", color: "#E2C07A" },
+    });
+    this.attachIdentifyBtn = el(
+      "button",
+      {
+        class: "pill-btn pill-btn-gold pill-btn-sm",
+        type: "button",
+        onClick: async () => {
+          const b64 = this.pendingPhotoB64;
+          this.pendingPhotoB64 = "";
+          this.renderDock();
+          await this.#identifyPhoto(b64);
+        },
+      },
+      ["🔍 识图"]
+    );
+    const attachClearBtn = el(
+      "button",
+      {
+        class: "pill-btn pill-btn-sm",
+        type: "button",
+        onClick: () => {
+          this.pendingPhotoB64 = "";
+          this.renderDock();
+        },
+      },
+      ["✕"]
+    );
+    this.attachRowEl = el(
+      "div",
+      { id: "composer-attach-row", class: "composer-attach-row hidden" },
+      [this.attachThumbEl, this.attachHintEl, this.attachIdentifyBtn, attachClearBtn]
+    );
 
-    const fileInput = el("input", {
+    this.fileInputEl = el("input", {
       id: "composer-photo-file",
       name: "photoFile",
       type: "file",
       accept: "image/*",
-      capture: "environment",
       class: "hidden",
     });
-    fileInput.addEventListener("change", () => {
-      const file = fileInput.files?.[0];
-      fileInput.value = "";
+    this.fileInputEl.addEventListener("change", () => {
+      const file = this.fileInputEl.files?.[0];
+      this.fileInputEl.value = "";
       if (!file) return;
       this.#compressImageFile(file).then((b64) => {
         if (!b64) {
           showToast("无法读取该图片，请换一张清晰照片重试");
           return;
         }
-        this.pendingPhotoB64 = b64;
-        this.openChatSheet();
-        showToast("照片已就绪：可点「识图」识别作品，或直接提问");
-        this.renderDock();
+        this.attachPhoto(b64);
       });
     });
 
-    const isLocal = this.ctx.getPrefs().execMode === "local";
-    const textInput = el("input", {
+    this.cameraBtnEl = el(
+      "button",
+      {
+        id: "composer-camera-btn",
+        class: "composer-icon-btn",
+        type: "button",
+        "aria-label": "开关摄像头取景与识图",
+        onClick: () => {
+          if (this.cameraOpen) this.closeCameraInline();
+          else this.openCameraInline();
+        },
+      },
+      ["📷"]
+    );
+
+    this.albumBtnEl = el(
+      "button",
+      {
+        id: "composer-album-btn",
+        class: "composer-icon-btn",
+        type: "button",
+        "aria-label": "从相册选图或拍照",
+        onClick: () => this.fileInputEl.click(),
+      },
+      ["🖼️"]
+    );
+
+    this.inputEl = el("input", {
       id: "unified-composer-input",
       name: "artworkQuestion",
       class: "composer-inner-input",
       type: "text",
       value: this.composerDraft,
-      placeholder: this.liveActive
-        ? "Live 对话中，也可随时打字追问..."
-        : isLocal
-        ? "本地离线搜索本画或全馆藏品..."
-        : "问眼前这幅画（可语音转字或拍图）...",
     });
-    textInput.addEventListener("input", () => {
-      this.composerDraft = textInput.value;
+    this.inputEl.addEventListener("input", () => {
+      this.composerDraft = this.inputEl.value;
     });
-    textInput.addEventListener("focus", () => {
+    this.inputEl.addEventListener("focus", () => {
       if (this.ctx.getArtworkChat(this.getActiveChatKey()).length > 0 && !this.chatOpen) {
         this.openChatSheet();
       }
     });
-    textInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.isComposing) {
+    this.inputEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229) {
         ev.preventDefault();
-        this.#submitUnifiedMessage(textInput.value);
+        this.#submitUnifiedMessage(this.inputEl.value);
       }
     });
 
-    const asrBtn = el(
+    this.asrBtnEl = el(
       "button",
       {
-        class: `composer-inline-btn ${this.asrListening ? "is-recording" : ""}`,
+        id: "composer-asr-btn",
+        class: "composer-inline-btn",
         type: "button",
         "aria-label": "语音输入转文字 (ASR)",
         onClick: () => this.#toggleAsrDictation(),
       },
-      [this.asrListening ? "⏹" : "🎤"]
+      ["🎤"]
     );
 
-    const sendBtn = el(
+    this.sendBtnEl = el(
       "button",
       {
+        id: "composer-send-btn",
         class: "composer-send-btn",
         type: "button",
-        disabled: this.asking,
         "aria-label": "发送消息",
-        onClick: () => this.#submitUnifiedMessage(textInput.value),
+        onClick: () => this.#submitUnifiedMessage(this.inputEl.value),
       },
-      [this.asking ? "…" : "➤"]
+      ["➤"]
     );
 
-    const liveBtn = el(
+    this.liveBtnEl = el(
       "button",
       {
-        class: `pill-btn pill-btn-sm ${this.liveActive ? "pill-btn-live-on" : "pill-btn-live"}`,
+        id: "composer-live-btn",
+        class: "pill-btn pill-btn-sm pill-btn-live",
         type: "button",
-        "aria-label": this.liveActive ? "结束 Live 连续对话" : "开启免提连续 Gemini 4 Live 对话",
         onClick: () => this.toggleLiveMode(),
       },
-      [this.liveActive ? "● 结束" : "🎙️ Live"]
+      ["🎙️ Live"]
     );
 
+    this.dockEl.appendChild(this.attachRowEl);
     this.dockEl.appendChild(
       el("div", { class: "composer-row" }, [
-        fileInput,
-        el(
-          "button",
-          {
-            class: `composer-icon-btn ${this.cameraOpen ? "active" : ""}`,
-            type: "button",
-            "aria-label": "开关摄像头取景与识图",
-            onClick: () => {
-              if (this.cameraOpen) this.closeCameraInline();
-              else this.openCameraInline();
-            },
-          },
-          ["📷"]
-        ),
-        el(
-          "button",
-          {
-            class: "composer-icon-btn",
-            type: "button",
-            "aria-label": "从相册选图或系统拍照",
-            onClick: () => fileInput.click(),
-          },
-          ["🖼️"]
-        ),
-        el("div", { class: "composer-input-pill" }, [textInput, asrBtn, sendBtn]),
-        liveBtn,
+        this.fileInputEl,
+        this.cameraBtnEl,
+        this.albumBtnEl,
+        el("div", { class: "composer-input-pill" }, [this.inputEl, this.asrBtnEl, this.sendBtnEl]),
+        this.liveBtnEl,
       ])
+    );
+    this.dockBuilt = true;
+  }
+
+  renderDock() {
+    if (!this.dockEl) return;
+    this.#buildDockOnce();
+
+    const isLocal = this.ctx.getPrefs().execMode === "local";
+    const hasPhoto = Boolean(this.pendingPhotoB64);
+    this.attachRowEl.classList.toggle("hidden", !hasPhoto);
+    if (hasPhoto) {
+      const wantSrc = `data:image/jpeg;base64,${this.pendingPhotoB64}`;
+      if (this.attachThumbEl.getAttribute("src") !== wantSrc) {
+        this.attachThumbEl.setAttribute("src", wantSrc);
+      }
+      this.attachHintEl.textContent = isLocal
+        ? "已选照片：可直接点「识图」离线匹配作品"
+        : "已附带照片：打字或语音发送给 Gemini 4 图解";
+      this.attachIdentifyBtn.disabled = this.asking;
+    }
+
+    this.cameraBtnEl.classList.toggle("active", this.cameraOpen);
+    this.inputEl.placeholder = this.liveActive
+      ? "Live 对话中，也可随时打字追问..."
+      : isLocal
+      ? "本地离线搜索本画或全馆藏品..."
+      : "问眼前这幅画（可语音转字或拍图）...";
+
+    this.asrBtnEl.classList.toggle("hidden", this.liveActive);
+    this.asrBtnEl.classList.toggle("is-recording", this.asrListening);
+    this.asrBtnEl.textContent = this.asrListening ? "⏹" : "🎤";
+
+    this.sendBtnEl.disabled = this.asking;
+    this.sendBtnEl.textContent = this.asking ? "…" : "➤";
+
+    this.liveBtnEl.className = `pill-btn pill-btn-sm ${
+      this.liveActive ? "pill-btn-live-on" : "pill-btn-live"
+    }`;
+    this.liveBtnEl.textContent = this.liveActive ? "● 结束" : "🎙️ Live";
+    this.liveBtnEl.setAttribute(
+      "aria-label",
+      this.liveActive ? "结束 Live 连续对话" : "开启免提连续 Gemini 4 Live 对话"
     );
   }
 
   /* ---------- Unified Message, Photo Recognition & ASR Handlers ---------- */
 
   async #submitUnifiedMessage(rawText) {
-    const q = String(rawText || "").trim();
+    const q = String(rawText ?? this.inputEl?.value ?? "").trim();
     const photo = this.pendingPhotoB64;
     if ((!q && !photo) || this.asking) return;
 
     this.composerDraft = "";
+    if (this.inputEl) this.inputEl.value = "";
     this.pendingPhotoB64 = "";
     this.chatOpen = true;
     this.renderDock();
 
     // If Live mode is active, send seamlessly into the live Gemini 4 session!
     if (this.ctx.live.isConnected()) {
-      this.ctx.live.sendTextQuestion(q, photo);
-      this.renderChatSheet();
+      await this.ctx.sendLiveMessage({ text: q, photoB64: photo });
       return;
     }
 
@@ -1573,14 +1719,14 @@ export class WalkStageView {
     this.asking = true;
     this.renderDock();
     const art = this.getActiveArtwork();
-    const res = await this.ctx.handleUnifiedTextOrPhoto(q, photo, art);
-    if (myEpoch !== this.askEpoch) return;
-    this.asking = false;
-    if (!res.ok) {
-      showToast(res.error || "处理失败", 3400);
+    try {
+      await this.ctx.sendChatMessage({ text: q, photoB64: photo, artwork: art });
+    } finally {
+      if (myEpoch === this.askEpoch) {
+        this.asking = false;
+        this.renderDock();
+      }
     }
-    this.renderChatSheet();
-    this.renderDock();
   }
 
   async #identifyPhoto(jpegBase64, { forceApi = false } = {}) {
@@ -1591,12 +1737,19 @@ export class WalkStageView {
     this.renderChatSheet();
     this.renderDock();
 
-    const res = await this.ctx.identifyArtworkFromPhoto(jpegBase64, { forceApi });
+    let res = null;
+    try {
+      res = await this.ctx.identifyArtworkFromPhoto(jpegBase64, { forceApi });
+    } finally {
+      if (myEpoch === this.askEpoch) {
+        this.asking = false;
+        this.renderDock();
+      }
+    }
     if (myEpoch !== this.askEpoch) return;
-    this.asking = false;
-    if (!res.ok) {
+    if (res && !res.ok && (this.ctx.getPrefs().execMode === "local" || this.ctx.getPrefs().offlineLock)) {
       showToast(res.error || "识图失败", 3500);
-    } else if (res.autoNavigatedArtwork) {
+    } else if (res?.autoNavigatedArtwork) {
       showToast(
         `🎯 已识别并定位到《${res.autoNavigatedArtwork.titleZh || res.autoNavigatedArtwork.titleEn}》`,
         3000
@@ -1722,13 +1875,13 @@ export class WalkStageView {
       reader.onload = () => {
         const img = new Image();
         img.onload = () => {
-          const maxW = 768;
+          const maxW = 1024;
           const scale = Math.min(1, maxW / (img.width || maxW));
           const c = document.createElement("canvas");
           c.width = Math.max(160, Math.round(img.width * scale));
           c.height = Math.max(120, Math.round(img.height * scale));
           c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-          const url = c.toDataURL("image/jpeg", 0.72);
+          const url = c.toDataURL("image/jpeg", 0.8);
           resolve(url.split(",")[1] || "");
         };
         img.onerror = () => resolve("");
