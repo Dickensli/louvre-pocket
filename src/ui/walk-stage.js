@@ -27,6 +27,7 @@ export class WalkStageView {
 
     this.selectedArtworkId = null;
     this.highlightedCatalogArk = "";
+    this.focusedCatalogItem = null;
     this.inRoomFilter = "";
     this.activeTier = "hook"; // "hook" | "story" | "details"
     this.activeHotspotIdx = 0;
@@ -44,6 +45,9 @@ export class WalkStageView {
     this.pendingPhotoB64 = "";
     this.composerDraft = "";
     this.asking = false;
+    this.askEpoch = 0;
+    this.liveEpoch = 0;
+    this.cameraEpoch = 0;
 
     // Live streaming state rendered directly inside the unified overlay feed
     this.liveSubtitle = "";
@@ -65,6 +69,9 @@ export class WalkStageView {
   getActiveArtwork() {
     const room = this.ctx.positioning.getRoom();
     if (!room) return null;
+    if (this.focusedCatalogItem && String(this.focusedCatalogItem.room) === String(room.room)) {
+      return this.focusedCatalogItem;
+    }
     const arts = this.ctx.catalog.getMasterpiecesInRoom(room.room);
     if (arts.length) {
       return arts.find((a) => a.id === this.selectedArtworkId) || arts[0];
@@ -85,6 +92,7 @@ export class WalkStageView {
   selectArtwork(artId) {
     this.selectedArtworkId = artId;
     this.highlightedCatalogArk = "";
+    this.focusedCatalogItem = null;
     this.activeTier = "hook";
     this.activeHotspotIdx = 0;
     this.openQaIdx.clear();
@@ -94,15 +102,38 @@ export class WalkStageView {
     this.render();
   }
 
-  focusCatalogEntry(ark) {
-    this.highlightedCatalogArk = String(ark || "");
-    this.selectedArtworkId = null;
+  focusCatalogEntry(itemOrArk) {
+    if (itemOrArk && typeof itemOrArk === "object") {
+      const room = this.ctx.positioning.getRoom();
+      const normalized = {
+        id: itemOrArk.id || itemOrArk.ark,
+        ark: itemOrArk.ark || itemOrArk.id,
+        room: String(itemOrArk.room || room?.room || ""),
+        titleZh: itemOrArk.title || itemOrArk.id,
+        titleEn: itemOrArk.title || itemOrArk.id,
+        titleOfficial: itemOrArk.title || itemOrArk.id,
+        artist: itemOrArk.artist || "",
+        date: itemOrArk.date || "",
+        wing: itemOrArk.wing || room?.wing || "",
+        level: itemOrArk.level ?? room?.level ?? "",
+        isCatalogEntry: true,
+      };
+      this.highlightedCatalogArk = String(normalized.ark || "");
+      this.focusedCatalogItem = normalized;
+      this.selectedArtworkId = null;
+      this.ctx.onArtworkFocus(normalized);
+    } else {
+      this.highlightedCatalogArk = String(itemOrArk || "");
+      this.focusedCatalogItem = null;
+      this.selectedArtworkId = null;
+    }
     this.render();
   }
 
   onRoomChanged() {
     this.selectedArtworkId = null;
     this.highlightedCatalogArk = "";
+    this.focusedCatalogItem = null;
     this.inRoomFilter = "";
     this.activeTier = "hook";
     this.activeHotspotIdx = 0;
@@ -114,7 +145,25 @@ export class WalkStageView {
     this.render();
   }
 
+  #stopAsrIfActive() {
+    if (this.asrRec) {
+      try {
+        this.asrRec.abort ? this.asrRec.abort() : this.asrRec.stop();
+      } catch (_e) {
+        // Ignore
+      }
+      this.asrRec = null;
+    }
+    this.asrListening = false;
+  }
+
   resetForMuseum() {
+    this.askEpoch += 1;
+    this.liveEpoch += 1;
+    this.cameraEpoch += 1;
+    this.asking = false;
+    this.composerDraft = "";
+    this.#stopAsrIfActive();
     this.roomCatalogCache.clear();
     this.closeCameraInline();
     this.chatOpen = false;
@@ -162,6 +211,7 @@ export class WalkStageView {
   }
 
   async openCameraInline({ synthetic = false } = {}) {
+    const myEpoch = ++this.cameraEpoch;
     this.cameraOpen = true;
     this.chatOpen = true;
     this.renderChatSheet();
@@ -170,6 +220,10 @@ export class WalkStageView {
     const ok = synthetic
       ? await this.ctx.camera.startSyntheticFeed(this.videoEl, art)
       : await this.ctx.camera.start(this.videoEl);
+    if (myEpoch !== this.cameraEpoch || !this.cameraOpen) {
+      this.ctx.camera.stop(true);
+      return false;
+    }
     if (ok) {
       this.ctx.positioning.enableCompass();
       this.ctx.camera.startFrameLoop((b64) => {
@@ -177,6 +231,8 @@ export class WalkStageView {
           this.ctx.live.sendVideoFrame(b64);
         }
       }, 1000);
+    } else {
+      this.cameraOpen = false;
     }
     this.renderChatSheet();
     this.renderDock();
@@ -184,8 +240,10 @@ export class WalkStageView {
   }
 
   closeCameraInline() {
+    this.cameraEpoch += 1;
     this.cameraOpen = false;
     this.ctx.camera.stop(true);
+    this.ctx.positioning.disableCompass();
     this.renderChatSheet();
     this.renderDock();
   }
@@ -197,6 +255,7 @@ export class WalkStageView {
    * - Seeds this artwork's existing typed chat history into Live for seamless continuation!
    */
   async enterLiveMode({ skipMic = false } = {}) {
+    const myEpoch = ++this.liveEpoch;
     if (this.ctx.getPrefs().execMode === "local") {
       this.ctx.updatePrefs({ execMode: "api", offlineLock: false });
       showToast("已切到 API 模式，正在连接 Gemini 4 Live...");
@@ -214,6 +273,10 @@ export class WalkStageView {
       waitReady: true,
       roomArtworks: peers,
     });
+    if (myEpoch !== this.liveEpoch || !this.liveActive) {
+      if (ok) this.ctx.live.disconnect();
+      return false;
+    }
     if (!ok) {
       this.liveActive = false;
       this.renderChatSheet();
@@ -229,6 +292,10 @@ export class WalkStageView {
 
     // Automatically open hands-free continuous mic (no press-and-hold needed!)
     const micOk = skipMic ? false : await this.ctx.live.startMic({ muted: false });
+    if (myEpoch !== this.liveEpoch || !this.liveActive) {
+      this.ctx.live.stopMic();
+      return false;
+    }
     this.liveSubtitle = micOk
       ? this.ctx.getPrefs().langMode === "en"
         ? "Hands-free Live is ON — just speak, type, or snap a photo anytime."
@@ -242,6 +309,7 @@ export class WalkStageView {
   }
 
   exitLiveMode() {
+    this.liveEpoch += 1;
     this.liveActive = false;
     this.thinkingActive = false;
     this.liveSubtitle = "";
@@ -491,6 +559,56 @@ export class WalkStageView {
           return hay.includes(q);
         });
 
+    if (this.focusedCatalogItem && String(this.focusedCatalogItem.room) === String(room.room)) {
+      const ci = this.focusedCatalogItem;
+      host.appendChild(
+        el("article", { class: "card card-gold" }, [
+          el("div", { class: "section-eyebrow", text: `官方馆藏名录 · Salle ${room.room}` }),
+          el("h2", { class: "serif-title art-header-title", text: ci.titleOfficial || ci.titleZh }),
+          el("div", {
+            class: "art-header-meta",
+            text: `${ci.artist || "佚名"}${ci.date ? ` · ${ci.date}` : ""} · ${ci.id}`,
+          }),
+          el("div", {
+            class: "field-hint",
+            style: { marginBottom: "10px" },
+            text: "已将本件馆藏绑定到当前对话上下文，可直接打字、拍照或开 Live 追问详情。",
+          }),
+          el("div", { class: "art-action-row", style: { marginBottom: "0" } }, [
+            el(
+              "button",
+              {
+                class: "pill-btn pill-btn-gold pill-btn-sm",
+                type: "button",
+                onClick: () => this.openChatSheet(),
+              },
+              ["💬 打开本展品专属对话"]
+            ),
+            allRoomArts.length
+              ? el(
+                  "button",
+                  {
+                    class: "pill-btn pill-btn-ghost pill-btn-sm",
+                    type: "button",
+                    onClick: () => {
+                      this.focusedCatalogItem = null;
+                      this.highlightedCatalogArk = "";
+                      this.ctx.onArtworkFocus(allRoomArts[0]);
+                      this.render();
+                    },
+                  },
+                  ["← 返回本厅精选"]
+                )
+              : null,
+          ]),
+        ])
+      );
+      if (allRoomArts.length === 0) {
+        host.appendChild(this.#renderCatalogFallbackCard(room, q));
+      }
+      return;
+    }
+
     if (filteredArts.length > 0) {
       let current =
         filteredArts.find((a) => a.id === this.selectedArtworkId) || filteredArts[0];
@@ -626,10 +744,19 @@ export class WalkStageView {
     const tierEnMap = { hook: art.hookEn, story: art.storyEn, details: art.detailsEn };
     const storyEn = tierEnMap[this.activeTier] || art.storyEn || art.hookEn || "";
 
+    const nextTitle = nextHighlight
+      ? langMode === "en"
+        ? nextHighlight.artwork.titleEn || nextHighlight.artwork.titleZh
+        : nextHighlight.artwork.titleZh || nextHighlight.artwork.titleEn
+      : "";
     const nextBtnText = nextHighlight
-      ? nextHighlight.sameRoom
-        ? `下一幅：${(nextHighlight.artwork.titleZh || nextHighlight.artwork.titleEn).slice(0, 10)} →`
-        : `下一热点：${(nextHighlight.artwork.titleZh || nextHighlight.artwork.titleEn).slice(0, 8)} (${nextHighlight.artwork.room}室) →`
+      ? langMode === "en"
+        ? nextHighlight.sameRoom
+          ? `Next: ${nextTitle.slice(0, 14)} →`
+          : `Next: ${nextTitle.slice(0, 12)} (Rm ${nextHighlight.artwork.room}) →`
+        : nextHighlight.sameRoom
+        ? `下一幅：${nextTitle.slice(0, 10)} →`
+        : `下一热点：${nextTitle.slice(0, 8)} (${nextHighlight.artwork.room}室) →`
       : null;
 
     const avail = art.availability2026;
@@ -696,7 +823,7 @@ export class WalkStageView {
               this.render();
             },
           },
-          [isVisited ? "✓ 已看" : "+ 打卡"]
+          [langMode === "en" ? (isVisited ? "✓ Seen" : "+ Check in") : isVisited ? "✓ 已看" : "+ 打卡"]
         ),
         nextHighlight
           ? el(
@@ -831,16 +958,7 @@ export class WalkStageView {
               class: `search-result-row ${isHl ? "highlighted" : ""}`,
               type: "button",
               onClick: () => {
-                this.ctx.onArtworkFocus({
-                  id: item.id,
-                  ark: item.ark,
-                  room: room.room,
-                  titleZh: item.title,
-                  titleEn: item.title,
-                  titleOfficial: item.title,
-                  artist: item.artist,
-                  date: item.date,
-                });
+                this.focusCatalogEntry(item);
                 this.openChatSheet();
                 showToast(`已锁定《${item.title.slice(0, 20)}》，可在底部提问或拍照`);
               },
@@ -1280,9 +1398,13 @@ export class WalkStageView {
     });
     fileInput.addEventListener("change", () => {
       const file = fileInput.files?.[0];
+      fileInput.value = "";
       if (!file) return;
       this.#compressImageFile(file).then((b64) => {
-        if (!b64) return;
+        if (!b64) {
+          showToast("无法读取该图片，请换一张清晰照片重试");
+          return;
+        }
         this.pendingPhotoB64 = b64;
         this.openChatSheet();
         showToast("照片已就绪：可点「识图」识别作品，或直接提问");
@@ -1409,10 +1531,12 @@ export class WalkStageView {
       return;
     }
 
+    const myEpoch = ++this.askEpoch;
     this.asking = true;
     this.renderDock();
     const art = this.getActiveArtwork();
     const res = await this.ctx.handleUnifiedTextOrPhoto(q, photo, art);
+    if (myEpoch !== this.askEpoch) return;
     this.asking = false;
     if (!res.ok) {
       showToast(res.error || "处理失败", 3400);
@@ -1423,12 +1547,14 @@ export class WalkStageView {
 
   async #identifyPhoto(jpegBase64, { forceApi = false } = {}) {
     if (!jpegBase64 || this.asking) return;
+    const myEpoch = ++this.askEpoch;
     this.asking = true;
     this.chatOpen = true;
     this.renderChatSheet();
     this.renderDock();
 
     const res = await this.ctx.identifyArtworkFromPhoto(jpegBase64, { forceApi });
+    if (myEpoch !== this.askEpoch) return;
     this.asking = false;
     if (!res.ok) {
       showToast(res.error || "识图失败", 3500);

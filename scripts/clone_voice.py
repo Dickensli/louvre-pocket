@@ -62,7 +62,7 @@ def main():
     ap = argparse.ArgumentParser(description="Create a Gemini 3.8 TTS replicated voice ID (voice_...)")
     ap.add_argument("--source", required=True, help="10-30s natural voice recording (.m4a/.mp3/.wav)")
     ap.add_argument("--consent", required=True, help="Consent statement recording (.m4a/.mp3/.wav)")
-    ap.add_argument("--name", default="My Louvre Guide Voice", help="Display name in your AI Studio project")
+    ap.add_argument("--name", default="My Museum Pocket Voice", help="Display name in your AI Studio project")
     ap.add_argument("--model", default="gemini-3.8-flash-tts", help="Target TTS model")
     ap.add_argument("--stateless", action="store_true", help="Use store=False (returns 7-day voicekey_...)")
     args = ap.parse_args()
@@ -113,7 +113,7 @@ def main():
     print("\nNext steps:")
     print(f"  1) Paste '{vid}' into Settings -> 自定义复刻音色 ID in the PWA.")
     print("  2) Regenerate all 40 core offline MP3s in YOUR voice (~$1.10 total):")
-    print(f"     python3 scripts/generate_audio.py --provider gemini-tts --voice {vid} --limit 40 --force")
+    print(f"     python3 scripts/generate_audio.py --museum louvre --provider gemini-tts --voice {vid} --limit 40 --force")
 
 
 if __name__ == "__main__":

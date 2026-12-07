@@ -2,7 +2,7 @@
 """Zero-Dependency Mock Gemini 4 Live + Hydrogen Snap + Gemini 3.8 TTS + Fault-Injection Server (v2).
 
 100% Python standard library (asyncio + RFC6455 WebSocket) — zero pip/npm installs required.
-Tests the entire v2 Louvre Pocket PWA end-to-end in a real browser without an API key:
+Tests the entire Museum Pocket PWA end-to-end in a real browser without an API key:
   - Gemini 4 Live WS lifecycle: setupComplete, thinkingConfig, sessionResumptionUpdate,
     mid-session BidiGenerateContentContextUpdate (contextUpdate.systemInstruction),
     realtimeInput.text, interactionStatus ("IN_PROGRESS" -> "IDLE"), streaming outputTranscription,
@@ -294,8 +294,17 @@ async def send_http(
     content_type: str,
     body: bytes,
     extra_headers: dict | None = None,
+    head_only: bool = False,
 ):
-    reason = {200: "OK", 204: "No Content", 400: "Bad Request", 404: "Not Found"}.get(status, "OK")
+    reason = {
+        200: "OK",
+        204: "No Content",
+        400: "Bad Request",
+        403: "Forbidden",
+        404: "Not Found",
+        405: "Method Not Allowed",
+        413: "Payload Too Large",
+    }.get(status, "OK")
     hdrs = {
         "Content-Type": content_type,
         "Content-Length": str(len(body)),
@@ -311,7 +320,7 @@ async def send_http(
         + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
         + "\r\n"
     )
-    writer.write(head.encode("ascii") + body)
+    writer.write(head.encode("ascii") + (b"" if head_only else body))
     await writer.drain()
 
 
@@ -347,11 +356,16 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             await handle_ws(reader, writer, headers)
             return
 
-        content_len = int(headers.get("content-length", "0") or "0")
+        try:
+            content_len = int(headers.get("content-length", "0") or "0")
+        except ValueError:
+            await send_http(writer, 400, "text/plain", b"Bad Content-Length")
+            return
         if content_len < 0 or content_len > 12 * 1024 * 1024:
             await send_http(writer, 413, "text/plain", b"Payload Too Large")
             return
         body = await reader.readexactly(content_len) if content_len > 0 else b""
+        is_head = method == "HEAD"
 
         if method == "OPTIONS":
             await send_http(writer, 204, "text/plain", b"")
@@ -428,8 +442,12 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 await send_http(writer, 200, "text/html; charset=utf-8", b"<html><body>Louvre Wi-Fi Portal</body></html>")
                 return
             req_data = json.loads(body.decode("utf-8") or "{}")
+            if not isinstance(req_data, dict):
+                await send_http(writer, 400, "application/json; charset=utf-8", b'{"ok":false,"error":"Invalid JSON object"}')
+                return
             prompt = str(req_data.get("prompt") or "")
-            img_b64 = str(req_data.get("imageBase64") or "")
+            imgs = [str(x) for x in (req_data.get("imagesBase64") or []) if x]
+            img_b64 = str(req_data.get("imageBase64") or (imgs[0] if imgs else ""))
             hist_len = len(req_data.get("history") or [])
             kb = round(len(img_b64) * 3 / 4 / 1024, 1) if img_b64 else 0
             room_ctx = extract_context_headline(req_data.get("systemInstruction") or f"Room {req_data.get('room', '')}")
@@ -439,8 +457,11 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             else:
                 ans = f"[Gemini 4 Hydrogen 问答 · 历史 {hist_len} 轮] " + ans
             matched_id = ""
-            if str(req_data.get("room") or "") == "711" and ("蒙娜丽莎" in ans or img_b64):
+            req_room = str(req_data.get("room") or "")
+            if req_room == "711" and ("蒙娜丽莎" in ans or img_b64):
                 matched_id = "cl010062370"
+            elif req_room == "32" and ("卡耶博特" in ans or img_b64):
+                matched_id = "caillebotte_boulevard_2026"
             await send_http(
                 writer,
                 200,
@@ -498,7 +519,13 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             mime = "image/svg+xml"
         elif target.suffix == ".mp3":
             mime = "audio/mpeg"
-        await send_http(writer, 200, mime or "application/octet-stream", target.read_bytes())
+        await send_http(
+            writer,
+            200,
+            mime or "application/octet-stream",
+            target.read_bytes(),
+            head_only=is_head,
+        )
     except Exception:
         pass
     finally:

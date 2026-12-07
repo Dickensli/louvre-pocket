@@ -15,12 +15,17 @@ const indexCaches = new Map();
 const indexPromises = new Map();
 
 function b64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
+  if (typeof b64 !== "string" || !b64) return new Uint8Array(0);
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch (_err) {
+    return new Uint8Array(0);
   }
-  return out;
 }
 
 function hexToBigInt(hex) {
@@ -47,19 +52,28 @@ function loadVisualIndex(museumConfig) {
   if (!indexPromises.has(key)) {
     const url = resolveMuseumPath(museumConfig, "data/visual_fingerprints.json");
     const promise = fetch(url)
-      .then((resp) => (resp.ok ? resp.json() : { items: [] }))
+      .then((resp) => {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return resp.json();
+      })
       .then((data) => {
-        const list = (data.items || []).map((row) => ({
-          id: row.id,
-          r: String(row.r || ""),
-          ar: Number(row.ar) || 1,
-          g: b64ToBytes(row.g),
-          g2: b64ToBytes(row.g2),
-          h: b64ToBytes(row.h),
-          dh: hexToBigInt(row.dh),
-          dh2: hexToBigInt(row.dh2),
-        }));
-        indexCaches.set(key, list);
+        const list = (data.items || [])
+          .filter((row) => row && row.id && row.g && row.g2 && row.h)
+          .map((row) => ({
+            id: row.id,
+            r: String(row.r || ""),
+            ar: Number(row.ar) || 1,
+            g: b64ToBytes(row.g),
+            g2: b64ToBytes(row.g2),
+            h: b64ToBytes(row.h),
+            dh: hexToBigInt(row.dh),
+            dh2: hexToBigInt(row.dh2),
+          }));
+        if (list.length > 0) {
+          indexCaches.set(key, list);
+        } else {
+          indexPromises.delete(key);
+        }
         return list;
       })
       .catch(() => {
@@ -272,6 +286,7 @@ export async function identifyArtworkLocally(jpegBase64, catalog, currentRoom) {
   return {
     ok: top.length > 0,
     matches: top,
-    autoLockRecommended: top.length > 0 && top[0].confidencePct >= 62,
+    autoLockRecommended:
+      top.length > 0 && top[0].confidencePct >= 68 && top[0].visualScore >= 0.68,
   };
 }

@@ -1,8 +1,54 @@
 // Museum Pocket Service Worker — Multi-Museum Offline-First Cache + Audio/TTS Preservation
-const CACHE_VERSION = "museum-pocket-v1-r2";
+const CACHE_VERSION = "museum-pocket-v1-r3";
 const THUMB_CACHE = "museum-thumbs-v1";
 const AUDIO_CACHE = "museum-audio-v1";
 const TTS_CACHE = "museum-tts-v1";
+const ALLOWED_THUMB_HOSTS = new Set([
+  "upload.wikimedia.org",
+  "commons.wikimedia.org",
+  "thumb.wikimedia.org",
+]);
+
+async function buildRangeResponse(fullResp, rangeHeader) {
+  const buf = await fullResp.arrayBuffer();
+  const total = buf.byteLength;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader || "").trim());
+  if (!match || !total) {
+    return new Response(buf, {
+      status: 200,
+      headers: {
+        "Content-Type": fullResp.headers.get("content-type") || "audio/mpeg",
+        "Accept-Ranges": "bytes",
+        "Content-Length": String(total),
+      },
+    });
+  }
+  let start = match[1] === "" ? 0 : Number.parseInt(match[1], 10);
+  let end = match[2] === "" ? total - 1 : Number.parseInt(match[2], 10);
+  if (match[1] === "" && match[2] !== "") {
+    const suffixLen = Number.parseInt(match[2], 10);
+    start = Math.max(0, total - suffixLen);
+    end = total - 1;
+  }
+  if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= total || start > end) {
+    return new Response("", {
+      status: 416,
+      headers: { "Content-Range": `bytes */${total}` },
+    });
+  }
+  end = Math.min(end, total - 1);
+  const slice = buf.slice(start, end + 1);
+  return new Response(slice, {
+    status: 206,
+    statusText: "Partial Content",
+    headers: {
+      "Content-Type": fullResp.headers.get("content-type") || "audio/mpeg",
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes ${start}-${end}/${total}`,
+      "Content-Length": String(slice.byteLength),
+    },
+  });
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -130,10 +176,10 @@ self.addEventListener("message", (event) => {
       (async () => {
         const cache = await caches.open(AUDIO_CACHE);
         let done = 0;
-        const urls = event.data.urls.slice(0, 200);
-        const audioPathRx = /^\.\/(museums\/[a-z0-9_-]+\/audio|assets\/audio)\//;
+        const urls = event.data.urls.slice(0, 400);
+        const audioPathRx = /^\.\/(?:museums\/[a-z0-9_-]+\/audio|assets\/audio)\/[A-Za-z0-9_.-]+\.mp3$/;
         for (const u of urls) {
-          if (typeof u !== "string" || !audioPathRx.test(u)) continue;
+          if (typeof u !== "string" || u.includes("..") || !audioPathRx.test(u)) continue;
           try {
             const hit = await cache.match(u);
             if (hit) {
@@ -141,7 +187,7 @@ self.addEventListener("message", (event) => {
               continue;
             }
             const resp = await fetch(u);
-            if (resp && resp.ok) {
+            if (resp && resp.status === 200) {
               await cache.put(u, resp);
               done += 1;
             }
@@ -165,9 +211,16 @@ self.addEventListener("message", (event) => {
       (async () => {
         const cache = await caches.open(THUMB_CACHE);
         let done = 0;
-        const urls = event.data.urls.slice(0, 180);
+        const urls = event.data.urls.slice(0, 200);
         for (const u of urls) {
-          if (typeof u !== "string" || !u.startsWith("https://")) continue;
+          if (typeof u !== "string") continue;
+          let parsedThumb;
+          try {
+            parsedThumb = new URL(u);
+          } catch (_urlErr) {
+            continue;
+          }
+          if (parsedThumb.protocol !== "https:" || !ALLOWED_THUMB_HOSTS.has(parsedThumb.hostname)) continue;
           try {
             const existing = await cache.match(u);
             if (existing) {
@@ -177,7 +230,7 @@ self.addEventListener("message", (event) => {
             try {
               const resp = await fetch(u, { mode: "cors", credentials: "omit" });
               const ct = (resp.headers.get("content-type") || "").toLowerCase();
-              if (resp.ok && ct.startsWith("image/")) {
+              if (resp.status === 200 && ct.startsWith("image/")) {
                 await cache.put(u, resp);
                 done += 1;
               }
@@ -223,11 +276,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   // Wikimedia Commons PD thumbnails -> Cache-first
-  if (
-    url.hostname === "upload.wikimedia.org" ||
-    url.hostname === "commons.wikimedia.org" ||
-    url.hostname === "thumb.wikimedia.org"
-  ) {
+  if (ALLOWED_THUMB_HOSTS.has(url.hostname)) {
     event.respondWith(
       caches.open(THUMB_CACHE).then(async (cache) => {
         const hit = await cache.match(req);
@@ -235,8 +284,8 @@ self.addEventListener("fetch", (event) => {
         try {
           const resp = await fetch(req);
           const ct = (resp.headers.get("content-type") || "").toLowerCase();
-          if (resp && (resp.type === "opaque" || (resp.ok && ct.startsWith("image/")))) {
-            cache.put(req, resp.clone());
+          if (resp && (resp.type === "opaque" || (resp.status === 200 && ct.startsWith("image/")))) {
+            cache.put(req, resp.clone()).catch(() => {});
           }
           return resp;
         } catch (_err) {
@@ -248,6 +297,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   // Local pre-generated offline MP3 guides across all museum packs -> dedicated AUDIO_CACHE
+  // Properly handles HTTP Range (206 Partial Content) requests from <audio> elements without crashing cache.put!
   if (
     url.origin === self.location.origin &&
     url.pathname.includes("/audio/") &&
@@ -255,12 +305,27 @@ self.addEventListener("fetch", (event) => {
   ) {
     event.respondWith(
       caches.open(AUDIO_CACHE).then(async (cache) => {
-        const hit = await cache.match(req);
-        if (hit) return hit;
+        const rangeHeader = req.headers.get("range");
+        const cacheKeyUrl = url.origin + url.pathname;
+        const hit = await cache.match(cacheKeyUrl);
+        if (hit) {
+          return rangeHeader ? buildRangeResponse(hit, rangeHeader) : hit;
+        }
         try {
           const net = await fetch(req);
-          if (net && net.ok) {
-            cache.put(req, net.clone());
+          if (net && net.status === 200) {
+            cache.put(cacheKeyUrl, net.clone()).catch(() => {});
+            return rangeHeader ? buildRangeResponse(net, rangeHeader) : net;
+          }
+          if (net && net.status === 206) {
+            // Background-fetch the full 200 file so subsequent offline plays & seeks work seamlessly
+            fetch(cacheKeyUrl)
+              .then((full) => {
+                if (full && full.status === 200) {
+                  cache.put(cacheKeyUrl, full).catch(() => {});
+                }
+              })
+              .catch(() => {});
           }
           return net;
         } catch (_err) {
@@ -284,11 +349,12 @@ self.addEventListener("fetch", (event) => {
     if (isAppCode) {
       event.respondWith(
         caches.open(CACHE_VERSION).then(async (cache) => {
-          const cached = await cache.match(req, { ignoreSearch: true });
+          const cacheKey = req.mode === "navigate" ? "./index.html" : req;
+          const cached = await cache.match(cacheKey, { ignoreSearch: true });
           const netPromise = fetch(req, { cache: "no-cache" })
             .then((net) => {
-              if (net && net.ok) {
-                cache.put(req, net.clone());
+              if (net && net.status === 200) {
+                cache.put(cacheKey, net.clone()).catch(() => {});
               }
               return net;
             })
@@ -322,8 +388,8 @@ self.addEventListener("fetch", (event) => {
         if (hit) return hit;
         try {
           const net = await fetch(req);
-          if (net && net.ok) {
-            cache.put(req, net.clone());
+          if (net && net.status === 200) {
+            cache.put(req, net.clone()).catch(() => {});
           }
           return net;
         } catch (_err) {

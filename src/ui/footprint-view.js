@@ -97,7 +97,7 @@ export class FootprintView {
                       el("div", { style: { fontWeight: "700" }, text: art.titleZh || art.titleEn }),
                       el("div", {
                         class: "field-hint",
-                        text: `${art.artistZh || ""} · Salle ${art.room}`,
+                        text: `${art.artistZh || art.artist || art.artistEn || "馆藏"} · Salle ${art.room}`,
                       }),
                     ]),
                     el("span", { class: "room-pill-wing", text: "回看" }),
@@ -160,7 +160,7 @@ export class FootprintView {
     ];
     for (const id of j.visitedArtworks || []) {
       const a = this.ctx.catalog.getMasterpieceById(id);
-      if (a) lines.push(`- **${a.titleZh || a.titleEn}**（${a.artistZh || a.artist}，Salle ${a.room}）`);
+      if (a) lines.push(`- **${a.titleZh || a.titleEn}**（${a.artistZh || a.artist || a.artistEn || "馆藏"}，Salle ${a.room}）`);
     }
     lines.push("", "## 现场问答笔记");
     for (const e of j.qaLog || []) {

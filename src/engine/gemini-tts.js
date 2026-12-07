@@ -224,10 +224,12 @@ export class WavMicRecorder {
   constructor() {
     this.ctx = null;
     this.stream = null;
+    this.source = null;
     this.processor = null;
     this.chunks = [];
     this.inputRate = 48000;
     this.recording = false;
+    this.recGen = 0;
   }
 
   async start() {
@@ -235,32 +237,62 @@ export class WavMicRecorder {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("当前浏览器不支持麦克风录音");
     }
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-      video: false,
-    });
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    this.ctx = new AudioCtx();
-    if (this.ctx.state === "suspended") await this.ctx.resume();
-    this.inputRate = this.ctx.sampleRate || 48000;
-    this.chunks = [];
+    const myGen = ++this.recGen;
+    let localStream = null;
+    let localCtx = null;
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        video: false,
+      });
+      if (myGen !== this.recGen) {
+        localStream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      localCtx = new AudioCtx();
+      if (localCtx.state === "suspended") await localCtx.resume();
+      if (myGen !== this.recGen) {
+        localStream.getTracks().forEach((t) => t.stop());
+        localCtx.close().catch(() => {});
+        return false;
+      }
+      this.stream = localStream;
+      this.ctx = localCtx;
+      this.inputRate = this.ctx.sampleRate || 48000;
+      this.chunks = [];
 
-    const src = this.ctx.createMediaStreamSource(this.stream);
-    const proc = this.ctx.createScriptProcessor(4096, 1, 1);
-    proc.onaudioprocess = (ev) => {
-      if (!this.recording) return;
-      const ch = ev.inputBuffer.getChannelData(0);
-      this.chunks.push(new Float32Array(ch));
-    };
-    src.connect(proc);
-    proc.connect(this.ctx.destination);
-    this.processor = proc;
-    this.recording = true;
-    return true;
+      const src = this.ctx.createMediaStreamSource(this.stream);
+      const proc = this.ctx.createScriptProcessor(4096, 1, 1);
+      proc.onaudioprocess = (ev) => {
+        if (!this.recording) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        this.chunks.push(new Float32Array(ch));
+      };
+      src.connect(proc);
+      proc.connect(this.ctx.destination);
+      this.source = src;
+      this.processor = proc;
+      this.recording = true;
+      return true;
+    } catch (err) {
+      if (localStream) localStream.getTracks().forEach((t) => t.stop());
+      if (localCtx) localCtx.close().catch(() => {});
+      throw err;
+    }
   }
 
   stopToWav24kBase64() {
+    this.recGen += 1;
     this.recording = false;
+    if (this.source) {
+      try {
+        this.source.disconnect();
+      } catch (_e) {
+        // Ignore
+      }
+      this.source = null;
+    }
     if (this.processor) {
       try {
         this.processor.disconnect();

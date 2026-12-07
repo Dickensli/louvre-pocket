@@ -19,6 +19,7 @@ export class CameraLensEngine extends EventTarget {
     this.canvas = document.createElement("canvas");
     this.ctx = this.canvas.getContext("2d");
     this.frameTimer = null;
+    this.startGen = 0;
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && this.wantedActive && !this.noPhotoLocked) {
@@ -51,17 +52,18 @@ export class CameraLensEngine extends EventTarget {
       this.#emit("error", { message: "已开启「禁拍展厅隐私锁」，请先解锁后再启用镜头。" });
       return false;
     }
-    if (videoEl) this.videoEl = videoEl;
-    this.wantedActive = true;
-
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      this.wantedActive = false;
       this.#emit("error", { message: "当前设备不支持浏览器摄像头 API，可直接使用展厅图文与离线讲解。" });
       return false;
     }
+    if (videoEl) this.videoEl = videoEl;
+    this.wantedActive = true;
+    const myGen = ++this.startGen;
 
     try {
       this.stopStreamOnly();
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: "environment" },
           width: { ideal: 1280 },
@@ -70,9 +72,17 @@ export class CameraLensEngine extends EventTarget {
         audio: false,
       });
 
+      // Guard against stop(), museum hot-swap, or no-photo lock triggered while permission prompt was open
+      if (myGen !== this.startGen || !this.wantedActive || this.noPhotoLocked) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+
+      this.stream = stream;
       const track = this.stream.getVideoTracks()[0];
       if (track) {
         track.addEventListener("ended", () => {
+          if (this.stream !== stream) return;
           this.active = false;
           this.#emit("state", { active: false, reason: "ended" });
         });
@@ -82,10 +92,15 @@ export class CameraLensEngine extends EventTarget {
         this.videoEl.srcObject = this.stream;
         await this.videoEl.play().catch(() => {});
       }
+      if (myGen !== this.startGen || !this.wantedActive || this.noPhotoLocked) {
+        this.stopStreamOnly();
+        return false;
+      }
       this.active = true;
       this.#emit("state", { active: true });
       return true;
     } catch (_err) {
+      if (myGen !== this.startGen) return false;
       this.active = false;
       this.wantedActive = false;
       this.#emit("error", { message: "未获取到后置摄像头权限（或设备无摄像头），已切回离线展厅辅助模式。" });
@@ -95,6 +110,7 @@ export class CameraLensEngine extends EventTarget {
   }
 
   stop(clearWanted = true) {
+    this.startGen += 1;
     if (clearWanted) this.wantedActive = false;
     this.stopFrameLoop();
     if (this.simTimer) {
@@ -152,12 +168,13 @@ export class CameraLensEngine extends EventTarget {
       sctx.fillText(`SIMULATED REAR CAMERA · Salle ${artwork?.room || "711"} · f#${frame}`, 320 + swayX, 252 + swayY);
     };
 
-    drawFrame();
-    this.simTimer = window.setInterval(drawFrame, 100);
     if (typeof simCanvas.captureStream !== "function") {
       this.#emit("error", { message: "当前浏览器不支持 Canvas captureStream 模拟镜头" });
       return false;
     }
+
+    drawFrame();
+    this.simTimer = window.setInterval(drawFrame, 100);
 
     this.stream = simCanvas.captureStream(10);
     if (this.videoEl) {

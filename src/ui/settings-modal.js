@@ -33,7 +33,7 @@ export function openSettingsModal(modalRoot, ctx) {
     }
   };
 
-  const close = () => {
+  const teardown = () => {
     isOpen = false;
     stopAnyRecorder();
     if ("serviceWorker" in navigator) {
@@ -42,8 +42,11 @@ export function openSettingsModal(modalRoot, ctx) {
       }
     }
     swListeners.length = 0;
-    modalRoot.classList.add("hidden");
-    clear(modalRoot);
+  };
+  ctx.setModalCleanup(teardown);
+
+  const close = () => {
+    ctx.closeModal();
   };
 
   const render = () => {
@@ -307,9 +310,15 @@ export function openSettingsModal(modalRoot, ctx) {
       if (proxyTokenInput.value.trim()) {
         setProxyTokenInMemory(proxyTokenInput.value.trim());
       }
+      const prevPrefs = ctx.getPrefs();
+      const rawBff = bffUrlInput.value.trim() || "http://127.0.0.1:8787";
+      const safeBffUrl = /^https?:\/\/[^/\s]+/i.test(rawBff) ? rawBff : "http://127.0.0.1:8787";
+      if (rawBff !== safeBffUrl) {
+        showToast("BFF 地址需以 http:// 或 https:// 开头，已回退默认地址", 3200);
+      }
       ctx.updatePrefs({
         transportMode: modeSelect.value,
-        bffUrl: bffUrlInput.value.trim() || "http://127.0.0.1:8787",
+        bffUrl: safeBffUrl,
         modelName: modelInput.value.trim() || "models/gemini-4-live",
         thinkingLevel: thinkingSelect.value,
         snapModelName: snapModelInput.value.trim() || "gemini-4-hydrogen",
@@ -322,8 +331,14 @@ export function openSettingsModal(modalRoot, ctx) {
         gpsAutoSuggest: gpsSuggestChk.checked,
         offlineLock: offlineLockChk.checked,
       });
-      if (offlineLockChk.checked) {
-        ctx.walkStage?.exitLiveMode();
+      if (
+        offlineLockChk.checked ||
+        prevPrefs.transportMode !== modeSelect.value ||
+        prevPrefs.bffUrl !== safeBffUrl
+      ) {
+        if (ctx.walkStage?.liveActive || ctx.live.state !== "idle") {
+          ctx.walkStage?.exitLiveMode();
+        }
       }
       ctx.connectivity.probeNow({ manual: true });
       showToast("设置已生效（密钥仅保留在内存）");
@@ -356,7 +371,9 @@ export function openSettingsModal(modalRoot, ctx) {
         showToast("Service Worker 未就绪，请先刷新一次页面");
         return;
       }
-      const urls = ctx.catalog.masterpieces.map((m) => m.audioUrl).filter(Boolean);
+      const urls = ctx.catalog.masterpieces
+        .flatMap((m) => [m.audioUrl, m.audioUrlEn])
+        .filter(Boolean);
       prefetchStatusEl.classList.remove("hidden");
       prefetchStatusEl.textContent = `正在离线锁定 ${urls.length} 条核心名作真人语音 MP3...`;
       const onMsg = (ev) => {

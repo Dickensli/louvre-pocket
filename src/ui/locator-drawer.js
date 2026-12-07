@@ -18,11 +18,15 @@ export function openLocatorDrawer(modalRoot, ctx, initialMode = "map") {
   let searchResults = { masterpieces: [], catalog: [] };
   let drawerMap = null;
   let closed = false;
+  let searchEpoch = 0;
+
+  ctx.setModalCleanup(() => {
+    closed = true;
+    searchEpoch += 1;
+  });
 
   const close = () => {
-    closed = true;
-    modalRoot.classList.add("hidden");
-    clear(modalRoot);
+    ctx.closeModal();
   };
 
   const render = () => {
@@ -120,7 +124,10 @@ export function openLocatorDrawer(modalRoot, ctx, initialMode = "map") {
           type: "button",
           onClick: async () => {
             mode = "search";
-            searchResults = await ctx.catalog.search(searchQuery, 24);
+            const mySearch = ++searchEpoch;
+            const res = await ctx.catalog.search(searchQuery, 24);
+            if (closed || mySearch !== searchEpoch) return;
+            searchResults = res;
             render();
           },
         },
@@ -230,6 +237,8 @@ export function openLocatorDrawer(modalRoot, ctx, initialMode = "map") {
       body.appendChild(renderQuickShortcuts());
     } else {
       const input = el("input", {
+        id: "locator-catalog-search",
+        name: "catalogSearch",
         class: "field-input",
         type: "search",
         value: searchQuery,
@@ -239,6 +248,18 @@ export function openLocatorDrawer(modalRoot, ctx, initialMode = "map") {
 
       const fillResults = () => {
         clear(listEl);
+        if (!searchResults.masterpieces.length && !searchResults.catalog.length) {
+          listEl.appendChild(
+            el("div", {
+              class: "field-hint",
+              style: { padding: "12px 6px", textAlign: "center" },
+              text: searchQuery.trim()
+                ? `未找到与「${searchQuery.trim()}」匹配的本地藏品，可尝试英文名、画家姓氏或展厅号。`
+                : "输入中英文画名、画家或厅号即可秒搜全馆藏品。",
+            })
+          );
+          return;
+        }
         for (const art of searchResults.masterpieces) {
           const isLoaned = art.availability2026?.status === "on_loan";
           const prefix = isLoaned
@@ -304,7 +325,10 @@ export function openLocatorDrawer(modalRoot, ctx, initialMode = "map") {
 
       input.addEventListener("input", async () => {
         searchQuery = input.value;
-        searchResults = await ctx.catalog.search(searchQuery, 24);
+        const mySearch = ++searchEpoch;
+        const res = await ctx.catalog.search(searchQuery, 24);
+        if (closed || mySearch !== searchEpoch) return;
+        searchResults = res;
         fillResults();
       });
 

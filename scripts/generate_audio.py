@@ -7,16 +7,16 @@ Supports two 100% clean, GitHub-safe providers:
   2. --provider edge-tts    : Free open-source neural TTS (zh-CN-XiaoxiaoNeural / en-US-AriaNeural),
                               zero API key required, works out-of-the-box offline via native <audio>.
 
-Outputs compact mono 32kbps MP3s (~180-320 KB per artwork) into assets/audio/<ark>.mp3
-(or assets/audio/<ark>_en.mp3 when --lang en) and updates data/masterpieces.json audioUrl/audioUrlEn.
+Outputs compact mono 32kbps MP3s (~180-320 KB per artwork) into museums/<id>/audio/<ark>.mp3
+(or museums/<id>/audio/<ark>_en.mp3 when --lang en) and updates museums/<id>/data/masterpieces.json audioUrl/audioUrlEn.
 
 Usage:
   # Free neural fallback (default, no API key needed):
-  uv run --with edge-tts python3 scripts/generate_audio.py --provider edge-tts --limit 40
+  uv run --with edge-tts python3 scripts/generate_audio.py --museum louvre --provider edge-tts --limit 40
 
   # Upgrade all 40 (or 180) to public Gemini 3.8 Flash TTS with your personal AI Studio key:
   export GEMINI_API_KEY="AIza..."
-  python3 scripts/generate_audio.py --provider gemini-tts --limit 40 --voice Leda
+  python3 scripts/generate_audio.py --museum louvre --provider gemini-tts --limit 40 --voice Leda
 """
 import argparse
 import asyncio

@@ -32,7 +32,7 @@ function base64ToInt16(b64) {
   for (let i = 0; i < bin.length; i += 1) {
     bytes[i] = bin.charCodeAt(i);
   }
-  return new Int16Array(bytes.buffer);
+  return new Int16Array(bytes.buffer, 0, Math.floor(bytes.byteLength / 2));
 }
 
 export class GeminiBidiEngine extends EventTarget {
@@ -66,10 +66,13 @@ export class GeminiBidiEngine extends EventTarget {
     // Audio I/O
     this.captureCtx = null;
     this.micStream = null;
+    this.micSource = null;
+    this.micSink = null;
     this.workletNode = null;
     this.micOpen = false;
     this.micMuted = true;
     this.micStartPromise = null;
+    this.micGen = 0;
     this.connectWaiters = [];
 
     this.playCtx = null;
@@ -179,6 +182,8 @@ export class GeminiBidiEngine extends EventTarget {
             ? ev.data
             : ev.data instanceof Blob
             ? await ev.data.text()
+            : ev.data instanceof ArrayBuffer
+            ? new TextDecoder().decode(ev.data)
             : "";
         if (!text || ws !== this.ws) return;
         const msg = JSON.parse(text);
@@ -209,6 +214,8 @@ export class GeminiBidiEngine extends EventTarget {
       }
       const code = ev.code || 1006;
       if (code === 1008 || code === 4003) {
+        this.stopMic();
+        this.flushPlayback();
         this.#setState("idle", "鉴权被拒或模型名不匹配，请检查设置");
         this.#emit("error", { message: "Live 鉴权失败或模型配置无效（Code " + code + "）" });
         this.connectivity.notifyLiveSocketState("fallback_snap", "鉴权失败，已退回打字/离线");
@@ -249,6 +256,9 @@ export class GeminiBidiEngine extends EventTarget {
     this.#resolveConnectWaiters(false);
     this.stopMic();
     this.flushPlayback();
+    if (this.playCtx && this.playCtx.state === "running") {
+      this.playCtx.suspend().catch(() => {});
+    }
     if (this.ws) {
       const oldWs = this.ws;
       this.ws = null;
@@ -405,9 +415,12 @@ export class GeminiBidiEngine extends EventTarget {
       this.#emit("error", { message: "当前环境不支持麦克风采集，请改用打字拍照提问。" });
       return false;
     }
+    const myGen = ++this.micGen;
     this.micStartPromise = (async () => {
+      let localStream = null;
+      let localCtx = null;
       try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({
+        localStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
@@ -416,15 +429,26 @@ export class GeminiBidiEngine extends EventTarget {
           },
           video: false,
         });
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        this.captureCtx = new AudioCtx();
-        if (this.captureCtx.state === "suspended") {
-          await this.captureCtx.resume();
+        if (myGen !== this.micGen || this.manualDisconnect) {
+          localStream.getTracks().forEach((t) => t.stop());
+          return false;
         }
-        await this.captureCtx.audioWorklet.addModule("./src/engine/audio-worklet.js");
-        const src = this.captureCtx.createMediaStreamSource(this.micStream);
-        this.workletNode = new AudioWorkletNode(this.captureCtx, "pcm16-capture-processor");
-        this.workletNode.port.onmessage = (ev) => {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        localCtx = new AudioCtx();
+        if (localCtx.state === "suspended") {
+          await localCtx.resume();
+        }
+        await localCtx.audioWorklet.addModule("./src/engine/audio-worklet.js");
+        if (myGen !== this.micGen || this.manualDisconnect) {
+          localStream.getTracks().forEach((t) => t.stop());
+          localCtx.close().catch(() => {});
+          return false;
+        }
+        const src = localCtx.createMediaStreamSource(localStream);
+        const worklet = new AudioWorkletNode(localCtx, "pcm16-capture-processor");
+        const sink = localCtx.createGain();
+        sink.gain.value = 0;
+        worklet.port.onmessage = (ev) => {
           if (this.micMuted || !this.isConnected()) return;
           const bytes = new Uint8Array(ev.data);
           this.#sendJson({
@@ -436,14 +460,25 @@ export class GeminiBidiEngine extends EventTarget {
             },
           });
         };
-        src.connect(this.workletNode);
+        src.connect(worklet);
+        worklet.connect(sink);
+        sink.connect(localCtx.destination);
+        this.micStream = localStream;
+        this.captureCtx = localCtx;
+        this.micSource = src;
+        this.micSink = sink;
+        this.workletNode = worklet;
         this.micOpen = true;
         this.micMuted = Boolean(muted);
         this.lastInputTranscript = "";
         this.#emit("mic", { active: !this.micMuted });
         return true;
       } catch (_err) {
-        this.#emit("error", { message: "麦克风权限被拒绝或无法启动，请检查浏览器权限。" });
+        if (localStream) localStream.getTracks().forEach((t) => t.stop());
+        if (localCtx) localCtx.close().catch(() => {});
+        if (myGen === this.micGen && !this.manualDisconnect) {
+          this.#emit("error", { message: "麦克风权限被拒绝或无法启动，请检查浏览器权限。" });
+        }
         return false;
       } finally {
         this.micStartPromise = null;
@@ -472,8 +507,17 @@ export class GeminiBidiEngine extends EventTarget {
   }
 
   stopMic() {
+    this.micGen += 1;
     this.micMuted = true;
     this.micOpen = false;
+    if (this.micSource) {
+      try {
+        this.micSource.disconnect();
+      } catch (_e) {
+        // Ignore
+      }
+      this.micSource = null;
+    }
     if (this.workletNode) {
       try {
         this.workletNode.disconnect();
@@ -481,6 +525,14 @@ export class GeminiBidiEngine extends EventTarget {
         // Ignore
       }
       this.workletNode = null;
+    }
+    if (this.micSink) {
+      try {
+        this.micSink.disconnect();
+      } catch (_e) {
+        // Ignore
+      }
+      this.micSink = null;
     }
     if (this.captureCtx) {
       this.captureCtx.close().catch(() => {});
@@ -594,6 +646,9 @@ export class GeminiBidiEngine extends EventTarget {
         });
         this.lastTranscript = "";
         if (fullyIdle) this.lastInputTranscript = "";
+      } else if (fullyIdle) {
+        this.lastInputTranscript = "";
+        this.#emit("turn_idle", {});
       }
       if (fullyIdle && this.pendingGoAway) {
         this.#seamlessResume();
@@ -612,8 +667,9 @@ export class GeminiBidiEngine extends EventTarget {
   }
 
   #enqueuePcm24k(base64Data) {
-    this.#ensurePlayAudioContext();
     const int16 = base64ToInt16(base64Data);
+    if (!int16.length) return;
+    this.#ensurePlayAudioContext();
     const buffer = this.playCtx.createBuffer(1, int16.length, 24000);
     const ch = buffer.getChannelData(0);
     for (let i = 0; i < int16.length; i += 1) {
@@ -659,6 +715,8 @@ export class GeminiBidiEngine extends EventTarget {
     if (this.manualDisconnect || this.getPrefs().offlineLock) return;
     this.reconnectAttempt += 1;
     if (this.reconnectAttempt > 5) {
+      this.stopMic();
+      this.flushPlayback();
       this.#setState("idle", "信号不稳定，已切回打字拍照 / 离线模式");
       this.connectivity.notifyLiveSocketState("fallback_snap", "多次重连超时，已降级拍照打字/离线");
       return;

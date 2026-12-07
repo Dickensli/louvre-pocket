@@ -21,6 +21,7 @@ export class ConnectivityEngine extends EventTarget {
     this.captivePortalDetected = false;
     this.wsBlocked = false;
     this.timer = null;
+    this.probeEpoch = 0;
 
     window.addEventListener("online", () => this.probeNow({ manual: true }));
     window.addEventListener("offline", () => this.#setMode("offline", "系统已离线，自动切换全本地离线导览"));
@@ -61,6 +62,7 @@ export class ConnectivityEngine extends EventTarget {
   }
 
   async probeNow({ manual = false } = {}) {
+    const myEpoch = ++this.probeEpoch;
     const prefs = this.getPrefs();
     if (manual) {
       this.wsBlocked = false;
@@ -86,6 +88,7 @@ export class ConnectivityEngine extends EventTarget {
           signal: ctrl.signal,
         });
         window.clearTimeout(timer);
+        if (myEpoch !== this.probeEpoch || this.getPrefs().offlineLock) return this.mode;
         const ct = resp.headers.get("content-type") || "";
         if (!resp.ok || !ct.includes("application/json")) {
           this.captivePortalDetected = ct.includes("text/html");
@@ -96,6 +99,7 @@ export class ConnectivityEngine extends EventTarget {
           );
         }
         const data = await resp.json();
+        if (myEpoch !== this.probeEpoch || this.getPrefs().offlineLock) return this.mode;
         if (data && data.ok === true) {
           this.captivePortalDetected = false;
           const rtt = Math.round(performance.now() - t0);
@@ -104,6 +108,7 @@ export class ConnectivityEngine extends EventTarget {
         return this.#recordFailure("代理健康检查未通过");
       } catch (_err) {
         window.clearTimeout(timer);
+        if (myEpoch !== this.probeEpoch || this.getPrefs().offlineLock) return this.mode;
         return this.#recordFailure("代理不可达，本地离线模式全速运行中");
       }
     }
@@ -129,6 +134,7 @@ export class ConnectivityEngine extends EventTarget {
         }
       );
       window.clearTimeout(timer);
+      if (myEpoch !== this.probeEpoch || this.getPrefs().offlineLock) return this.mode;
       const ct = resp.headers.get("content-type") || "";
       if (ct.includes("text/html")) {
         this.captivePortalDetected = true;
@@ -145,6 +151,7 @@ export class ConnectivityEngine extends EventTarget {
       return this.#recordFailure(`直连探测异常 (${resp.status})，已保持离线模式`);
     } catch (_err) {
       window.clearTimeout(timer);
+      if (myEpoch !== this.probeEpoch || this.getPrefs().offlineLock) return this.mode;
       return this.#recordFailure("无法直连 Gemini 服务，本地离线模式全速运行中");
     }
   }

@@ -1,5 +1,5 @@
 {
-  "version": "2026.12.16-v3",
+  "version": "2026.12-v3",
   "generatedAt": "2026-12-07",
   "source": "collections.louvre.fr (Etalab 2.0) + Wikimedia Commons (PD-Art)",
   "roomCount": 391,
@@ -12,9 +12,9 @@
     "700"
   ],
   "sha256": {
-    "rooms": "c40c9960e47ddf96",
+    "rooms": "bf7ff4315530a8df",
     "catalog": "970c26962f81a461",
-    "masterpieces": "ce02f6d65c31243c",
+    "masterpieces": "46b7c1d3eca46ada",
     "visualFingerprints": "f55871a3ae03c4f8"
   },
   "bilingual": true,

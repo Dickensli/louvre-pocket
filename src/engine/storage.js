@@ -206,7 +206,19 @@ export function saveMuseumJournal(museumId, journal) {
   const id = String(museumId || "louvre");
   try {
     const all = loadAllJournalsMap();
-    all[id] = journal;
+    // Strip heavy base64 retry photo payloads before persisting to localStorage (5MB quota safe);
+    // in-session retries remain intact on the live `journal` object in RAM.
+    const sanitizedChats = {};
+    for (const [artKey, msgs] of Object.entries(journal?.artworkChats || {})) {
+      if (!Array.isArray(msgs)) continue;
+      sanitizedChats[artKey] = msgs.map((m) =>
+        m && m.retryPhotoB64 ? { ...m, retryPhotoB64: "" } : m
+      );
+    }
+    all[id] = {
+      ...journal,
+      artworkChats: sanitizedChats,
+    };
     window.localStorage.setItem(JOURNALS_KEY, JSON.stringify(all));
   } catch (_err) {
     // Ignore quota errors

@@ -154,7 +154,13 @@ export class TourView {
 
     // 4) Stops
     for (const stop of route.stops || []) {
-      const isCurrent = curRoom && String(curRoom.room) === String(stop.room);
+      const isCurrent =
+        Boolean(curRoom) &&
+        (String(curRoom.room) === String(stop.room) ||
+          (stop.artworkIds || []).some((id) => {
+            const a = this.ctx.catalog.getMasterpieceById(id);
+            return a && String(a.room) === String(curRoom.room);
+          }));
       const isDone = completed.has(stop.step);
       const curArtId = this.ctx.currentArtwork?.id;
       const artBtns = (stop.artworkIds || [])

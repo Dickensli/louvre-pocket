@@ -50,9 +50,13 @@ class MuseumApp {
     this.lastUserQuestion = "";
     this.userTurnLogged = false;
     this.gpsSuggestionDismissedWing = "";
+    this.modalCleanup = null;
 
     this.catalog = new MuseumCatalog();
-    this.audioPlayer = new OfflineAudioPlayer(() => this.prefs);
+    this.audioPlayer = new OfflineAudioPlayer(
+      () => this.prefs,
+      () => this.museum?.id
+    );
     this.camera = new CameraLensEngine();
     this.connectivity = new ConnectivityEngine(
       () => this.prefs,
@@ -133,6 +137,9 @@ class MuseumApp {
 
       this.museum = await this.registry.loadMuseumConfig(startMuseumId);
       await this.catalog.loadMuseum(this.museum);
+      if (this.prefs.activeMuseumId !== this.museum.id) {
+        this.prefs = savePrefs({ activeMuseumId: this.museum.id });
+      }
       this.journal = loadMuseumJournal(this.museum.id, this.museum.defaultRoom);
     } catch (_err) {
       showToast("数据初始化失败，请确认通过 HTTP 服务器打开页面", 5000);
@@ -221,6 +228,8 @@ class MuseumApp {
 
     this.museum = nextCfg;
     this.gpsSuggestionDismissedWing = "";
+    const gpsBanner = document.getElementById("gps-banner");
+    if (gpsBanner) gpsBanner.classList.add("hidden");
     this.journal = loadMuseumJournal(nextCfg.id, nextCfg.defaultRoom);
     this.prefs = savePrefs({ activeMuseumId: nextCfg.id });
 
@@ -300,9 +309,10 @@ class MuseumApp {
 
   #registerServiceWorker() {
     if ("serviceWorker" in navigator) {
+      const hadController = Boolean(navigator.serviceWorker.controller);
       let reloading = false;
       navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (reloading) return;
+        if (!hadController || reloading) return;
         reloading = true;
         window.location.reload();
       });
@@ -363,6 +373,7 @@ class MuseumApp {
     });
 
     document.getElementById("btn-settings").addEventListener("click", () => {
+      this.closeModal();
       openSettingsModal(document.getElementById("modal-root"), this);
     });
 
@@ -536,6 +547,24 @@ class MuseumApp {
       this.walkStage.renderChatSheet();
     });
 
+    this.live.addEventListener("interrupted", () => {
+      this.lastUserQuestion = "";
+      this.userTurnLogged = false;
+      this.walkStage.liveUserText = "";
+      this.walkStage.liveSubtitle = "";
+      this.walkStage.thinkingActive = false;
+      this.walkStage.renderChatSheet();
+    });
+
+    this.live.addEventListener("turn_idle", () => {
+      this.lastUserQuestion = "";
+      this.userTurnLogged = false;
+      this.walkStage.liveUserText = "";
+      this.walkStage.liveSubtitle = "";
+      this.walkStage.thinkingActive = false;
+      this.walkStage.renderChatSheet();
+    });
+
     this.live.addEventListener("error", (ev) => {
       showToast(ev.detail.message, 3600);
     });
@@ -546,8 +575,18 @@ class MuseumApp {
   getNextRouteStopForRoom(room) {
     const stops = this.catalog.tourRoute?.stops || [];
     if (!stops.length || !room) return null;
+    const roomStr = String(room.room);
     const completed = new Set(this.journal.completedStops || []);
-    const idx = stops.findIndex((s) => String(s.room) === String(room.room));
+    let idx = stops.findIndex((s) => String(s.room) === roomStr);
+    if (idx < 0) {
+      // Also match secondary rooms included in multi-room stops (e.g., Orsay Rooms 36-38 or 60/64/69/71)
+      idx = stops.findIndex((s) =>
+        (s.artworkIds || []).some((aid) => {
+          const art = this.catalog.getMasterpieceById(aid);
+          return art && String(art.room) === roomStr;
+        })
+      );
+    }
     if (idx >= 0) {
       const currentStop = stops[idx];
       const nextStop = stops[idx + 1] || null;
@@ -591,14 +630,18 @@ class MuseumApp {
     }
     const routeInfo = this.getNextRouteStopForRoom(this.positioning.getRoom());
     if (routeInfo?.nextStop) {
-      const firstId = (routeInfo.nextStop.artworkIds || [])[0];
-      const firstArt = firstId
-        ? this.catalog.getMasterpieceById(firstId)
-        : this.catalog.getMasterpiecesInRoom(routeInfo.nextStop.room)[0];
+      const stopOnView = (routeInfo.nextStop.artworkIds || [])
+        .map((id) => this.catalog.getMasterpieceById(id))
+        .find((a) => a && a.availability2026?.status !== "on_loan");
+      const firstArt =
+        stopOnView ||
+        this.catalog
+          .getMasterpiecesInRoom(routeInfo.nextStop.room)
+          .find((a) => a.availability2026?.status !== "on_loan");
       if (firstArt && firstArt.id !== currentArt.id) {
         return {
           artwork: firstArt,
-          sameRoom: false,
+          sameRoom: String(firstArt.room) === String(currentArt.room),
           walkingCue: routeInfo.nextStop.walkingCue || "",
         };
       }
@@ -608,18 +651,34 @@ class MuseumApp {
 
   /* ---------- Overlay Drawers & Modals (Consolidated: Locator + Route/Footprint + Settings) ---------- */
 
+  setModalCleanup(fn) {
+    this.modalCleanup = typeof fn === "function" ? fn : null;
+  }
+
   closeModal() {
+    const cleanup = this.modalCleanup;
+    this.modalCleanup = null;
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch (_err) {
+        // Ignore teardown errors
+      }
+    }
     const modalRoot = document.getElementById("modal-root");
     if (!modalRoot) return;
+    modalRoot.onclick = null;
     modalRoot.classList.add("hidden");
     clear(modalRoot);
   }
 
   openLocator(initialMode = "map") {
+    this.closeModal();
     openLocatorDrawer(document.getElementById("modal-root"), this, initialMode);
   }
 
   openRouteDrawer(initialTab = "tour") {
+    this.closeModal();
     let tab = initialTab;
     const modalRoot = document.getElementById("modal-root");
 
@@ -730,7 +789,7 @@ class MuseumApp {
     } else if (!hasKey && cur?.room !== String(item.room)) {
       this.positioning.setRoomByNumber(item.room, "search");
     }
-    this.walkStage.focusCatalogEntry(item.ark);
+    this.walkStage.focusCatalogEntry(item);
   }
 
   openArtwork(art, { autoplay = false } = {}) {
@@ -897,8 +956,10 @@ class MuseumApp {
   }
 
   async #answerLocally(question, photoB64, artwork) {
-    const chatKey = this.walkStage.getActiveChatKey();
+    const opMuseumId = this.museum?.id || "";
     const art = artwork || this.walkStage.getActiveArtwork() || this.currentArtwork;
+    const chatKey = art?.id || this.walkStage.getActiveChatKey();
+    const isEn = this.prefs.langMode === "en";
     const q = String(question || "").trim();
     const ql = q.toLowerCase();
 
@@ -915,23 +976,29 @@ class MuseumApp {
         (item) =>
           (item.q && item.q.toLowerCase().includes(ql)) ||
           (item.a && item.a.toLowerCase().includes(ql)) ||
-          (item.qEn && item.qEn.toLowerCase().includes(ql))
+          (item.qEn && item.qEn.toLowerCase().includes(ql)) ||
+          (item.aEn && item.aEn.toLowerCase().includes(ql))
       );
       if (qaHit) {
+        const hitQ = isEn ? qaHit.qEn || qaHit.q : qaHit.q;
+        const hitA = isEn ? qaHit.aEn || qaHit.a : qaHit.a;
         this.appendArtworkChat(chatKey, {
           role: "model",
-          text: `【本画离线精选答复】\n${qaHit.q}\n${qaHit.a}`,
+          text: isEn ? `[Offline Curated Q&A]\n${hitQ}\n${hitA}` : `【本画离线精选答复】\n${hitQ}\n${hitA}`,
           source: "local",
         });
-        return { ok: true, answer: qaHit.a };
+        return { ok: true, answer: hitA };
       }
     }
 
-    // 2) Search across all 180 masterpieces + 26,813 official catalog locally!
+    // 2) Search across active museum's masterpieces + full official catalog locally!
     const found = await this.catalog.search(q, 5);
+    if ((this.museum?.id || "") !== opMuseumId) {
+      return { ok: false, error: "已切换博物馆，取消本次检索" };
+    }
     const mpMatches = (found.masterpieces || []).slice(0, 3).map((m) => ({
       id: m.id,
-      title: m.titleZh || m.titleEn,
+      title: isEn ? m.titleEn || m.titleZh : m.titleZh || m.titleEn,
       room: m.room,
       confidencePct: 100,
     }));
@@ -941,7 +1008,9 @@ class MuseumApp {
 
     let reply = "";
     if (mpMatches.length || catLines.length) {
-      reply = `【本地离线检索结果】关于「${q}」：\n`;
+      reply = isEn
+        ? `[Offline Catalog Search] Matches for "${q}":\n`
+        : `【本地离线检索结果】关于「${q}」：\n`;
       if (mpMatches.length) {
         reply += mpMatches.map((m) => `★ 《${m.title}》（Salle ${m.room}）`).join("\n");
       }
@@ -953,9 +1022,16 @@ class MuseumApp {
         art.availability2026?.status === "on_loan"
           ? `⚠️ 注意：本画目前借展于${art.availability2026.destination}（${art.availability2026.dates}）。${art.availability2026.tip || ""}\n`
           : "";
-      reply = `${loanNote}【本地离线模式】本画《${art.titleZh || art.titleEn}》重点看点：${art.details || art.story || art.hook}\n如需自由追问，点顶部切换至「API」即可调用 Gemini 4。`;
+      const body = isEn
+        ? art.detailsEn || art.storyEn || art.hookEn || art.details || art.story || art.hook || ""
+        : art.details || art.story || art.hook || "";
+      reply = isEn
+        ? `${loanNote}[Offline Mode] Highlights for "${art.titleEn || art.titleZh}": ${body}\nSwitch top pill to "API" to ask Gemini 4 freely.`
+        : `${loanNote}【本地离线模式】本画《${art.titleZh || art.titleEn}》重点看点：${body}\n如需自由追问，点顶部切换至「API」即可调用 Gemini 4。`;
     } else {
-      reply = `【本地离线模式】未在本地 ${this.museum?.totalCatalogLabel || ""} 藏品名录中找到「${q}」，可换关键词或点顶部切换至「API」问 Gemini 4。`;
+      reply = isEn
+        ? `[Offline Mode] No matches for "${q}" in the local ${this.museum?.totalCatalogLabel || ""} catalog. Try another keyword or switch to "API".`
+        : `【本地离线模式】未在本地 ${this.museum?.totalCatalogLabel || ""} 藏品名录中找到「${q}」，可换关键词或点顶部切换至「API」问 Gemini 4。`;
     }
 
     this.appendArtworkChat(chatKey, {
@@ -963,6 +1039,7 @@ class MuseumApp {
       text: reply,
       source: "local",
       visualMatches: mpMatches.length ? mpMatches : undefined,
+      retryPhotoB64: photoB64 || "",
     });
     return { ok: true, answer: reply };
   }

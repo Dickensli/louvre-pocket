@@ -59,12 +59,17 @@ export class MuseumMapWidget {
     this.svgNode = null;
     const levels = this.ctx.museum?.levels || [{ id: "0", label: "0 层" }];
     this.currentLevel = String(this.ctx.museum?.defaultLevel || levels[0].id);
-    this.tourRoomKeys = new Set(
-      (this.ctx.catalog.tourRoute?.stops || [])
-        .map((s) => s.roomKey || this.ctx.catalog.getRoomByNumber(s.room)?.id)
-        .filter(Boolean)
-        .map(String)
-    );
+    const tourKeys = new Set();
+    for (const s of this.ctx.catalog.tourRoute?.stops || []) {
+      const primaryKey = s.roomKey || this.ctx.catalog.getRoomByNumber(s.room)?.id;
+      if (primaryKey) tourKeys.add(String(primaryKey));
+      for (const aid of s.artworkIds || []) {
+        const art = this.ctx.catalog.getMasterpieceById(aid);
+        const rk = art?.roomKey || (art ? this.ctx.catalog.getRoomByNumber(art.room)?.id : null);
+        if (rk) tourKeys.add(String(rk));
+      }
+    }
+    this.tourRoomKeys = tourKeys;
     this.#buildShell();
   }
 
@@ -503,10 +508,17 @@ export class MuseumMapWidget {
         this.capturedPointerId = null;
       }
       this.pointers.delete(ev.pointerId);
-      if (this.pointers.size === 0) {
+      if (this.pointers.size === 1) {
+        // Re-anchor pan smoothly when lifting one finger after a 2-finger pinch
+        const [rem] = Array.from(this.pointers.values());
+        this.startPt = { x: rem.x, y: rem.y };
+        this.lastPt = { x: rem.x, y: rem.y };
+        this.pinchDist = 0;
+      } else if (this.pointers.size === 0) {
         this.dragging = false;
         this.startPt = null;
         this.lastPt = null;
+        this.pinchDist = 0;
         window.setTimeout(() => {
           this.dragMoved = false;
         }, 40);

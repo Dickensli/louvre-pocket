@@ -19,6 +19,7 @@ Checks:
    - /api/health strict JSON response & Cache-Control: no-store
 """
 import asyncio
+import base64
 import json
 import py_compile
 import re
@@ -42,21 +43,51 @@ def test_museum_packs():
         assert cfg.get("levels"), f"Missing levels in {mid}"
         assert cfg.get("promptConfig", {}).get("factSheet"), f"Missing promptConfig.factSheet in {mid}"
 
-        # Collect all SVG data-names across all floors
+        # Collect all SVG data-names per level
         svg_names = set()
+        svg_by_level = {}
         for lv in cfg["levels"]:
             svg_path = mdir / lv["svg"]
             assert svg_path.is_file(), f"Missing SVG {svg_path}"
-            svg_names.update(re.findall(r'data-name="([^"]+)"', svg_path.read_text(encoding="utf-8")))
+            lvl_names = set(re.findall(r'data-name="([^"]+)"', svg_path.read_text(encoding="utf-8")))
+            svg_by_level[str(lv["id"])] = lvl_names
+            svg_names.update(lvl_names)
 
         rooms_raw = json.loads((mdir / "data" / "rooms.json").read_text(encoding="utf-8"))
-        room_keys = {r["id"] for r in rooms_raw} if isinstance(rooms_raw, list) else set(rooms_raw.keys())
+        rooms_map = (
+            {str(r["id"]): r for r in rooms_raw}
+            if isinstance(rooms_raw, list)
+            else {str(k): {**v, "id": str(k)} for k, v in rooms_raw.items()}
+        )
+        room_keys = set(rooms_map.keys())
+        room_nums = {str(r.get("room")) for r in rooms_map.values() if r.get("room") is not None}
         assert room_keys, f"Empty rooms.json in {mid}"
+
+        # Verify default room & every room maps to its floor SVG
+        drk = str(cfg.get("defaultRoomKey") or "")
+        assert drk in rooms_map, f"{mid}: bad defaultRoomKey {drk}"
+        assert str(rooms_map[drk].get("room")) == str(cfg.get("defaultRoom")), f"{mid}: defaultRoom mismatch"
+        assert str(rooms_map[drk].get("level")) == str(cfg.get("defaultLevel")), f"{mid}: defaultLevel mismatch"
+        for rk, room in rooms_map.items():
+            lvl_id = str(room.get("level"))
+            assert rk in svg_by_level.get(lvl_id, set()), f"{mid}: room {rk} (L{lvl_id}) missing in floor SVG"
+
+        # Verify quickRooms, GPS anchors, simFixtures
+        for qr in cfg.get("quickRooms") or []:
+            assert str(qr["room"]) in room_nums, f"{mid}: quickRoom {qr['room']} missing"
+        for anc in (cfg.get("gps") or {}).get("anchors") or []:
+            for rn in anc.get("quickRooms") or []:
+                assert str(rn) in room_nums, f"{mid}: GPS quickRoom {rn} missing"
+        fx = cfg.get("simFixtures") or {}
+        for k_fx in ("startRoom", "switchRoom"):
+            if fx.get(k_fx):
+                assert str(fx[k_fx]) in room_nums, f"{mid}: simFixtures.{k_fx}={fx[k_fx]} missing"
 
         mps = json.loads((mdir / "data" / "masterpieces.json").read_text(encoding="utf-8"))
         mp_by_id = {str(m["id"]): m for m in mps}
         assert len(mps) >= 50, f"Too few masterpieces in {mid}: {len(mps)}"
         for m in mps:
+            assert str(m.get("room")) in room_nums, f"{mid}: masterpiece {m['id']} bad room {m.get('room')}"
             if m.get("roomKey"):
                 assert str(m["roomKey"]) in room_keys, f"{mid}: masterpiece {m['id']} bad roomKey {m['roomKey']}"
             if m.get("audioUrl"):
@@ -65,14 +96,35 @@ def test_museum_packs():
 
         route = json.loads((mdir / "data" / "tour_route.json").read_text(encoding="utf-8"))
         for stop in route.get("stops") or []:
+            assert str(stop.get("room")) in room_nums, f"{mid}: tour_route stop {stop['step']} missing room {stop.get('room')}"
             for aid in stop.get("artworkIds") or []:
                 assert str(aid) in mp_by_id, f"{mid}: tour_route stop {stop['step']} missing artwork {aid}"
                 status = (mp_by_id[str(aid)].get("availability2026") or {}).get("status")
                 assert status != "on_loan", f"{mid}: tour_route stop {stop['step']} includes on_loan work {aid}!"
+        for h in route.get("dec2026Highlights") or route.get("highlights") or []:
+            if h.get("room"):
+                assert str(h["room"]) in room_nums, f"{mid}: highlight missing room {h['room']}"
+            if h.get("artworkId"):
+                assert str(h["artworkId"]) in mp_by_id, f"{mid}: highlight missing artwork {h['artworkId']}"
+        for rn in (route.get("bonusLoop") or {}).get("rooms") or []:
+            assert str(rn) in room_nums, f"{mid}: bonusLoop missing room {rn}"
+
+        cat = json.loads((mdir / "data" / "catalog_index.json").read_text(encoding="utf-8"))
+        if cfg.get("totalCatalogLabel"):
+            assert int(str(cfg["totalCatalogLabel"]).replace(",", "")) == len(cat), (
+                f"{mid}: totalCatalogLabel {cfg['totalCatalogLabel']} != catalog_index len {len(cat)}"
+            )
 
         vfp = json.loads((mdir / "data" / "visual_fingerprints.json").read_text(encoding="utf-8"))
         vfp_items = vfp.get("items") or []
         assert len(vfp_items) >= len(mps) * 0.95, f"{mid}: low visual fingerprint coverage {len(vfp_items)}/{len(mps)}"
+        for row in vfp_items:
+            assert str(row["id"]) in mp_by_id, f"{mid}: vfp orphan id {row['id']}"
+            assert str(row.get("r")) == str(mp_by_id[str(row["id"])].get("room")), f"{mid}: vfp room mismatch {row['id']}"
+            assert len(base64.b64decode(row["g"])) == 192
+            assert len(base64.b64decode(row["g2"])) == 108
+            assert len(base64.b64decode(row["h"])) == 24
+            assert len(str(row["dh"])) == 16 and len(str(row["dh2"])) == 16
         print(f"  [PASS] pack={mid}: rooms={len(room_keys)}, svgKeys={len(svg_names)}, mps={len(mps)}, vfp={len(vfp_items)}, stops={len(route['stops'])}")
 
 
@@ -83,13 +135,15 @@ def test_sw_precache():
     assets = re.findall(r'"([^"]+)"', m.group(1))
     missing = [a for a in assets if a != "./" and not (ROOT / a.lstrip("./")).exists()]
     assert not missing, f"Missing SW precache assets: {missing}"
-    print(f"  [PASS] sw.js PRECACHE_ASSETS: {len(assets)}/{len(assets)} exist on disk")
+    assert "buildRangeResponse" in sw_txt and "net.status === 200" in sw_txt, "sw.js missing HTTP 206 Range / status===200 cache guards"
+    assert "ALLOWED_THUMB_HOSTS" in sw_txt, "sw.js missing Wikimedia thumbnail host allowlist"
+    print(f"  [PASS] sw.js PRECACHE_ASSETS: {len(assets)}/{len(assets)} exist on disk + Range/206 & allowlist guards")
 
 
 def test_security_and_hygiene():
     key_rx = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z]{20,}|ghp_[0-9A-Za-z]{20,}|Bearer\s+[A-Za-z0-9._-]{20,})")
-    internal_rx = re.compile(r"\b(daikon|loas|google3|g3doc|corp\.google|citc|borg|pixel fold|deepmind)\b", re.I)
-    personal_rx = re.compile(r"(Maison Albar|Restaurant Auguste|布鲁塞尔|12/9[–-]12/12|你 .* 在伦敦|你 .* 下午 16:00)", re.I)
+    internal_rx = re.compile(r"\b(daikon|loas|google3|g3doc|corp\.google|citc|borg|pixel fold|deepmind)\b|@google\.com", re.I)
+    personal_rx = re.compile(r"(Maison Albar|Restaurant Auguste|布鲁塞尔|12/9[–-]12/12|12/16|12/18|2026\.12\.16|计划\s+重开|刚2026|如果不赶游船|你 .* 在伦敦|你 .* 下午 16:00)", re.I)
     xss_rx = re.compile(r"\b(eval|Function|document\.write|alert|confirm|prompt)\s*\(|\.(innerHTML|outerHTML)\s*=")
 
     for py in sorted(ROOT.rglob("*.py")):
@@ -167,7 +221,27 @@ async def test_bff_security():
         idx = await rm_ok.json()
         assert len(idx["museums"]) >= 2
 
-    print("  [PASS] bff/server.py security: CSP/headers, strict CORS, CSWSH WS Origin guard, traversal blocking, method guard")
+        # 7. Non-object JSON payloads rejected cleanly with 400 (not 500)
+        orig_key = bff_server.GEMINI_API_KEY
+        bff_server.GEMINI_API_KEY = "dummy-test-key"
+        try:
+            for ep in ("/api/snap", "/api/tts", "/api/voices"):
+                r_arr = await client.post(ep, data="[]", headers={"Content-Type": "application/json"})
+                assert r_arr.status == 400, f"Expected 400 for list body on {ep}, got {r_arr.status}"
+                r_null = await client.post(ep, data="null", headers={"Content-Type": "application/json"})
+                assert r_null.status == 400, f"Expected 400 for null body on {ep}, got {r_null.status}"
+        finally:
+            bff_server.GEMINI_API_KEY = orig_key
+
+        # 8. Per-endpoint rate-limit bucket isolation (TTS bucket does not starve Snap bucket)
+        bff_server._RATE_WINDOW.clear()
+        for _ in range(30):
+            assert bff_server._check_rate_limit("127.0.0.99", "tts", limit=30)
+        assert not bff_server._check_rate_limit("127.0.0.99", "tts", limit=30)
+        assert bff_server._check_rate_limit("127.0.0.99", "snap", limit=30)
+        bff_server._RATE_WINDOW.clear()
+
+    print("  [PASS] bff/server.py security: CSP/headers, strict CORS, CSWSH WS Origin guard, traversal blocking, method guard, JSON/rate-limit guards")
 
 
 def main():

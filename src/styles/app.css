@@ -1,4 +1,4 @@
-/* Unified Single-Stage Walk Mode UI — OLED Museum Obsidian (Orsay Pocket v3) */
+/* Unified Multi-Museum Single-Stage Walk Mode UI — OLED Museum Obsidian (Museum Pocket) */
 *,
 *::before,
 *::after {
@@ -167,17 +167,6 @@ button {
   background: var(--status-offline);
 }
 
-.net-pill[data-exec="local"] {
-  border-color: rgba(200, 164, 93, 0.52);
-  background: rgba(200, 164, 93, 0.14);
-  color: #E2C07A;
-}
-
-.net-pill[data-exec="local"] .net-dot {
-  background: var(--gold);
-  box-shadow: none;
-}
-
 .net-pill[data-mode="live"] {
   border-color: rgba(52, 211, 153, 0.42);
   color: #A7F3D0;
@@ -202,6 +191,18 @@ button {
 .net-pill[data-mode="reconnecting"] .net-dot {
   background: var(--status-snap);
   animation: pulse-dot 1s infinite;
+}
+
+.net-pill[data-exec="local"] {
+  border-color: rgba(200, 164, 93, 0.52);
+  background: rgba(200, 164, 93, 0.14);
+  color: #E2C07A;
+}
+
+.net-pill[data-exec="local"] .net-dot {
+  background: var(--gold);
+  box-shadow: none;
+  animation: none;
 }
 
 .icon-btn {
@@ -1476,17 +1477,22 @@ button {
 .museum-svg [data-name],
 .louvre-svg [data-name],
 .orsay-svg [data-name] {
-  pointer-events: all;
   fill: #1F2937;
   stroke: #4B5C78;
   stroke-width: 1.4px;
-  cursor: pointer;
   transition: fill 130ms ease, stroke 130ms ease;
 }
 
-.museum-svg [data-name]:hover,
-.louvre-svg [data-name]:hover,
-.orsay-svg [data-name]:hover {
+.museum-svg .room-clickable,
+.louvre-svg .room-clickable,
+.orsay-svg .room-clickable {
+  pointer-events: all;
+  cursor: pointer;
+}
+
+.museum-svg .room-clickable:hover,
+.louvre-svg .room-clickable:hover,
+.orsay-svg .room-clickable:hover {
   fill: #2B384C;
   stroke: #C8A45D;
 }

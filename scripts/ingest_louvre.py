@@ -34,7 +34,7 @@ CLOSED_ROOMS_INFO = {
     },
     "700": {
         "status": "advisory",
-        "reason": "Salle Mollien（《自由引导人民》《梅杜萨之筏》）12/1–12/15 闭馆，计划 12/16 重开——出发前一晚请复核官网开放表",
+        "reason": "Salle Mollien（《自由引导人民》《梅杜萨之筏》）12/1–12/15 闭馆，计划 12 月中旬重开——出发前一晚请复核官网开放表",
     },
 }
 
@@ -414,7 +414,7 @@ def main():
         wings[c["wing"]] = wings.get(c["wing"], 0) + 1
 
     manifest = {
-        "version": "2026.12.16-v1",
+        "version": "2026.12-v3",
         "generatedAt": "2026-12-05",
         "source": "collections.louvre.fr (Etalab 2.0) + Wikimedia Commons (PD-Art)",
         "roomCount": len(rooms),

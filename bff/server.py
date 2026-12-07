@@ -25,12 +25,13 @@ import base64
 import hmac
 import logging
 import os
+import re
 import struct
 import time
 import urllib.parse
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOGGER = logging.getLogger("museum-pocket-bff")
@@ -48,12 +49,15 @@ PUBLIC_GEMINI_HTTP = "https://generativelanguage.googleapis.com/v1beta/models"
 PUBLIC_GEMINI_INTERACTIONS = "https://generativelanguage.googleapis.com/v1beta/interactions"
 PUBLIC_GEMINI_VOICES = "https://generativelanguage.googleapis.com/v1beta/voices"
 
+BFF_PORT = int(os.environ.get("BFF_PORT", "8787"))
+_DEFAULT_ORIGINS = (
+    f"http://127.0.0.1:{BFF_PORT},http://localhost:{BFF_PORT},"
+    "http://127.0.0.1:8787,http://localhost:8787,"
+    "http://127.0.0.1:8080,http://localhost:8080"
+)
 ALLOWED_ORIGINS = {
     o.strip()
-    for o in os.environ.get(
-        "ALLOWED_ORIGINS",
-        "http://127.0.0.1:8787,http://localhost:8787,http://127.0.0.1:8080,http://localhost:8080",
-    ).split(",")
+    for o in os.environ.get("ALLOWED_ORIGINS", _DEFAULT_ORIGINS).split(",")
     if o.strip()
 }
 
@@ -76,22 +80,23 @@ CSP_HEADER = (
     "http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*;"
 )
 
-# Simple in-memory IP rate limit for HTTP AI endpoints (30 req/min)
-_RATE_WINDOW: dict[str, list[float]] = {}
+# Simple in-memory per-(IP, endpoint) rate limit for HTTP/WS AI endpoints
+_RATE_WINDOW: dict[tuple[str, str], list[float]] = {}
 
 
-def _check_rate_limit(peer: str, limit: int = 30) -> bool:
+def _check_rate_limit(peer: str, bucket: str = "default", limit: int = 30) -> bool:
     now = time.monotonic()
     # Periodically evict stale peer entries to prevent unbounded memory growth
     if len(_RATE_WINDOW) > 512:
         for k in [key for key, ts in _RATE_WINDOW.items() if not ts or now - ts[-1] >= 60.0]:
             _RATE_WINDOW.pop(k, None)
-    hits = [t for t in _RATE_WINDOW.get(peer, []) if now - t < 60.0]
+    key = (peer, bucket)
+    hits = [t for t in _RATE_WINDOW.get(key, []) if now - t < 60.0]
     if len(hits) >= limit:
-        _RATE_WINDOW[peer] = hits
+        _RATE_WINDOW[key] = hits
         return False
     hits.append(now)
-    _RATE_WINDOW[peer] = hits
+    _RATE_WINDOW[key] = hits
     return True
 
 
@@ -194,13 +199,15 @@ async def handle_snap(request: web.Request) -> web.Response:
             headers=headers,
         )
     peer = request.remote or "127.0.0.1"
-    if not _check_rate_limit(peer):
+    if not _check_rate_limit(peer, "snap", limit=30):
         return web.json_response({"ok": False, "error": "Rate limit exceeded"}, status=429, headers=headers)
 
     try:
         body = await request.json()
     except Exception:
         return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400, headers=headers)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "JSON body must be an object"}, status=400, headers=headers)
 
     prompt = str(body.get("prompt") or "").strip()[:1200]
     sys_inst = str(body.get("systemInstruction") or "").strip()[:4800]
@@ -235,26 +242,35 @@ async def handle_snap(request: web.Request) -> web.Response:
 
     url = f"{PUBLIC_GEMINI_HTTP}/{urllib.parse.quote(SNAP_MODEL)}:generateContent"
     timeout = ClientTimeout(total=20)
-    async with ClientSession(timeout=timeout) as session:
-        async with session.post(
-            url,
-            headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-            json=upstream_body,
-        ) as resp:
-            if resp.status != 200:
-                LOGGER.warning("Upstream /api/snap error status=%s", resp.status)
-                return web.json_response(
-                    {"ok": False, "error": f"Upstream returned {resp.status}"},
-                    status=502,
-                    headers=headers,
-                )
-            data = await resp.json()
-            answer = "".join(
-                p.get("text", "")
-                for p in data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                if not p.get("thought")
-            ).strip()
-            return web.json_response({"ok": True, "answer": answer}, headers=headers)
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(
+                url,
+                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                json=upstream_body,
+            ) as resp:
+                if resp.status != 200:
+                    LOGGER.warning("Upstream /api/snap error status=%s", resp.status)
+                    return web.json_response(
+                        {"ok": False, "error": f"Upstream returned {resp.status}"},
+                        status=502,
+                        headers=headers,
+                    )
+                data = await resp.json()
+                candidates = data.get("candidates") or []
+                first_cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+                parts = (first_cand.get("content") or {}).get("parts") or []
+                answer = "".join(
+                    p.get("text", "")
+                    for p in parts
+                    if isinstance(p, dict) and not p.get("thought")
+                ).strip()
+                return web.json_response({"ok": True, "answer": answer}, headers=headers)
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "Upstream request timed out"}, status=504, headers=headers)
+    except (ClientError, ValueError):
+        LOGGER.warning("Upstream /api/snap request failed")
+        return web.json_response({"ok": False, "error": "Upstream request failed"}, status=502, headers=headers)
 
 
 async def handle_tts(request: web.Request) -> web.Response:
@@ -268,13 +284,15 @@ async def handle_tts(request: web.Request) -> web.Response:
             headers=headers,
         )
     peer = request.remote or "127.0.0.1"
-    if not _check_rate_limit(peer):
+    if not _check_rate_limit(peer, "tts", limit=30):
         return web.json_response({"ok": False, "error": "Rate limit exceeded"}, status=429, headers=headers)
 
     try:
         body = await request.json()
     except Exception:
         return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400, headers=headers)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "JSON body must be an object"}, status=400, headers=headers)
 
     text = str(body.get("text") or "").strip()[:1800]
     if not text:
@@ -309,39 +327,52 @@ async def handle_tts(request: web.Request) -> web.Response:
     }
 
     timeout = ClientTimeout(total=30)
-    async with ClientSession(timeout=timeout) as session:
-        async with session.post(
-            PUBLIC_GEMINI_INTERACTIONS,
-            headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-            json=upstream_body,
-        ) as resp:
-            if resp.status != 200:
-                LOGGER.warning("Upstream /api/tts error status=%s", resp.status)
-                return web.json_response(
-                    {"ok": False, "error": f"Upstream TTS returned {resp.status}"},
-                    status=502,
-                    headers=headers,
-                )
-            data = await resp.json()
-            audio_part = None
-            for step in reversed(data.get("steps") or []):
-                if step.get("type") != "model_output":
-                    continue
-                for c in step.get("content") or []:
-                    if c.get("type") == "audio" and c.get("data"):
-                        audio_part = c
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(
+                PUBLIC_GEMINI_INTERACTIONS,
+                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                json=upstream_body,
+            ) as resp:
+                if resp.status != 200:
+                    LOGGER.warning("Upstream /api/tts error status=%s", resp.status)
+                    return web.json_response(
+                        {"ok": False, "error": f"Upstream TTS returned {resp.status}"},
+                        status=502,
+                        headers=headers,
+                    )
+                data = await resp.json()
+                audio_part = None
+                for step in reversed(data.get("steps") or []):
+                    if step.get("type") != "model_output":
+                        continue
+                    for c in step.get("content") or []:
+                        if c.get("type") == "audio" and c.get("data"):
+                            audio_part = c
+                            break
+                    if audio_part:
                         break
-                if audio_part:
-                    break
-            if not audio_part:
-                return web.json_response({"ok": False, "error": "No audio returned"}, status=502, headers=headers)
-            raw = base64.b64decode(audio_part["data"])
-            mime = str(audio_part.get("mime_type") or audio_part.get("mimeType") or "audio/wav").lower()
-            if raw.startswith(b"RIFF"):
-                return web.Response(body=raw, content_type="audio/wav", headers=headers)
-            if "pcm" in mime or "l16" in mime:
-                return web.Response(body=_pcm24k_to_wav(raw, 24000), content_type="audio/wav", headers=headers)
-            return web.Response(body=raw, content_type=mime or "audio/wav", headers=headers)
+                if not audio_part:
+                    return web.json_response({"ok": False, "error": "No audio returned"}, status=502, headers=headers)
+                try:
+                    raw = base64.b64decode(audio_part["data"])
+                except Exception:
+                    return web.json_response({"ok": False, "error": "Invalid upstream audio payload"}, status=502, headers=headers)
+                mime_full = str(audio_part.get("mime_type") or audio_part.get("mimeType") or "audio/wav").lower()
+                mime_base = mime_full.split(";", 1)[0].strip() or "audio/wav"
+                if raw.startswith(b"RIFF"):
+                    return web.Response(body=raw, content_type="audio/wav", headers=headers)
+                if "pcm" in mime_full or "l16" in mime_full:
+                    rate_m = re.search(r"rate=(\d+)", mime_full)
+                    sr = int(rate_m.group(1)) if rate_m else 24000
+                    sr = sr if 8000 <= sr <= 48000 else 24000
+                    return web.Response(body=_pcm24k_to_wav(raw, sr), content_type="audio/wav", headers=headers)
+                return web.Response(body=raw, content_type=mime_base, headers=headers)
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "Upstream TTS timed out"}, status=504, headers=headers)
+    except (ClientError, ValueError):
+        LOGGER.warning("Upstream /api/tts request failed")
+        return web.json_response({"ok": False, "error": "Upstream TTS failed"}, status=502, headers=headers)
 
 
 async def handle_voices(request: web.Request) -> web.Response:
@@ -355,29 +386,37 @@ async def handle_voices(request: web.Request) -> web.Response:
             headers=headers,
         )
     peer = request.remote or "127.0.0.1"
-    if not _check_rate_limit(peer, limit=10):
+    if not _check_rate_limit(peer, "voices", limit=10):
         return web.json_response({"ok": False, "error": "Rate limit exceeded"}, status=429, headers=headers)
     try:
         body = await request.json()
     except Exception:
         return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400, headers=headers)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "JSON body must be an object"}, status=400, headers=headers)
 
     timeout = ClientTimeout(total=60)
-    async with ClientSession(timeout=timeout) as session:
-        async with session.post(
-            PUBLIC_GEMINI_VOICES,
-            headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-            json=body,
-        ) as resp:
-            if resp.status >= 400:
-                LOGGER.warning("Upstream /api/voices error status=%s", resp.status)
-                return web.json_response(
-                    {"ok": False, "error": f"Upstream Voices API returned {resp.status}"},
-                    status=502 if resp.status >= 500 else resp.status,
-                    headers=headers,
-                )
-            data = await resp.json()
-            return web.json_response(data, status=resp.status, headers=headers)
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(
+                PUBLIC_GEMINI_VOICES,
+                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                json=body,
+            ) as resp:
+                if resp.status >= 400:
+                    LOGGER.warning("Upstream /api/voices error status=%s", resp.status)
+                    return web.json_response(
+                        {"ok": False, "error": f"Upstream Voices API returned {resp.status}"},
+                        status=502 if resp.status >= 500 else resp.status,
+                        headers=headers,
+                    )
+                data = await resp.json()
+                return web.json_response(data, status=resp.status, headers=headers)
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "Upstream Voices API timed out"}, status=504, headers=headers)
+    except (ClientError, ValueError):
+        LOGGER.warning("Upstream /api/voices request failed")
+        return web.json_response({"ok": False, "error": "Upstream Voices API failed"}, status=502, headers=headers)
 
 
 async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
@@ -387,7 +426,7 @@ async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
         raise web.HTTPForbidden(text="Disallowed WebSocket Origin")
 
     peer = request.remote or "127.0.0.1"
-    if not _check_rate_limit(peer, limit=15):
+    if not _check_rate_limit(peer, "ws_live", limit=15):
         raise web.HTTPTooManyRequests(text="Rate limit exceeded")
 
     ok_auth, selected_proto = _is_authorized_ws(request)
@@ -429,6 +468,10 @@ async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
                 )
                 for task in pending:
                     task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             await client_ws.close(code=1011, message=b"Upstream connection failed")
 
@@ -484,7 +527,7 @@ def create_app() -> web.Application:
 
 if __name__ == "__main__":
     host = os.environ.get("BFF_HOST", "127.0.0.1")
-    port = int(os.environ.get("BFF_PORT", "8787"))
+    port = BFF_PORT
     LOGGER.info(
         "Museum Pocket BFF listening on http://%s:%d (liveReady=%s, snap=%s, tts=%s)",
         host,

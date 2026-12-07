@@ -32,7 +32,7 @@ export class SelfTestSimulator {
     if (this.snapshot) return;
     this.snapshot = {
       museumId: this.ctx.museum?.id || "louvre",
-      prefs: { ...this.ctx.getPrefs() },
+      prefs: JSON.parse(JSON.stringify(this.ctx.getPrefs())),
       journal: JSON.parse(JSON.stringify(this.ctx.journal)),
     };
   }
@@ -155,6 +155,7 @@ export class SelfTestSimulator {
     this.#captureSnapshotOnce();
     this.running = true;
     this.results = [];
+    this.render();
     const record = (name, pass, detail) => {
       this.results.push({ name, pass, detail });
       this.render();

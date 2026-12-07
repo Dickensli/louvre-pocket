@@ -12,17 +12,21 @@ import { synthesizeGeminiTts } from "./gemini-tts.js";
 const SPEEDS = [0.9, 1.0, 1.2, 1.4];
 
 export class OfflineAudioPlayer extends EventTarget {
-  constructor(getPrefs) {
+  constructor(getPrefs, getMuseumId = null) {
     super();
     this.getPrefs = typeof getPrefs === "function" ? getPrefs : () => ({ speechRate: 1.0 });
+    this.getMuseumId = typeof getMuseumId === "function" ? getMuseumId : () => this.getPrefs().activeMuseumId || "museum";
     const initialRate = this.getPrefs().speechRate || 1.0;
     this.rate = SPEEDS.includes(initialRate) ? initialRate : 1.0;
     this.audioEl = new Audio();
     this.audioEl.preload = "none";
+    this.audioEl.defaultPlaybackRate = this.rate;
+    this.audioEl.playbackRate = this.rate;
     this.playing = false;
     this.paused = false;
     this.loading = false;
     this.currentArtwork = null;
+    this.currentSpeakText = "";
     this.currentTier = "full";
     this.currentLang = "zh";
     this.currentSubtitle = "";
@@ -34,7 +38,10 @@ export class OfflineAudioPlayer extends EventTarget {
 
     this.audioEl.addEventListener("ended", () => this.#finish());
     this.audioEl.addEventListener("error", () => {
-      if (this.currentArtwork && !this.usingSpeech) {
+      if ((!this.playing && !this.loading) || this.usingSpeech) return;
+      if (this.currentSpeakText) {
+        this.#speakSegments([this.currentSpeakText], this.currentLang);
+      } else if (this.currentArtwork) {
         this.#speakSegments(
           this.#buildSegments(this.currentArtwork, this.currentTier, this.currentLang),
           this.currentLang
@@ -72,6 +79,7 @@ export class OfflineAudioPlayer extends EventTarget {
   cycleSpeed() {
     const idx = SPEEDS.indexOf(this.rate);
     this.rate = SPEEDS[(idx + 1) % SPEEDS.length];
+    this.audioEl.defaultPlaybackRate = this.rate;
     this.audioEl.playbackRate = this.rate;
     if (this.usingSpeech && this.playing && "speechSynthesis" in window) {
       this.#restartCurrentSpeechChunk();
@@ -84,6 +92,7 @@ export class OfflineAudioPlayer extends EventTarget {
     this.stop();
     const myGen = ++this.speechGen;
     this.currentArtwork = art;
+    this.currentSpeakText = "";
     this.currentTier = tier;
     this.currentLang = lang === "en" ? "en" : "zh";
 
@@ -123,7 +132,7 @@ export class OfflineAudioPlayer extends EventTarget {
       this.currentSubtitle = `Salle ${art.room} · Gemini 真人语音准备中...`;
       this.#emit();
       const activeVoice = (prefs.customVoiceId || "").trim() || prefs.voiceName || "Leda";
-      const mid = prefs.activeMuseumId || "museum";
+      const mid = this.getMuseumId() || prefs.activeMuseumId || "museum";
       const cacheKey = `${mid}:${art.ark || art.id}:${this.currentLang}:${tier}:${activeVoice}`;
       const res = await synthesizeGeminiTts({
         prefs,
@@ -152,19 +161,26 @@ export class OfflineAudioPlayer extends EventTarget {
     this.stop();
     const myGen = ++this.speechGen;
     const useLang = lang === "en" ? "en" : "zh";
+    const cleanText = String(text || "").trim();
     this.currentArtwork = { titleZh: title, titleEn: title, room: "" };
+    this.currentSpeakText = cleanText;
     this.currentLang = useLang;
 
     const prefs = this.getPrefs();
-    if (prefs.preferGeminiTtsOnline && text && text.length <= 1200) {
+    if (prefs.preferGeminiTtsOnline && cleanText && cleanText.length <= 1200) {
       this.loading = true;
       this.currentSubtitle = "Gemini TTS 合成中...";
       this.#emit();
+      const activeVoice = (prefs.customVoiceId || "").trim() || prefs.voiceName || "Leda";
+      let hash = 0;
+      for (let i = 0; i < cleanText.length; i += 1) {
+        hash = ((hash << 5) - hash + cleanText.charCodeAt(i)) | 0;
+      }
       const res = await synthesizeGeminiTts({
         prefs,
-        text,
+        text: cleanText,
         lang: useLang,
-        cacheKey: `qa:${useLang}:${text.slice(0, 64)}:${text.length}`,
+        cacheKey: `qa:${useLang}:${activeVoice}:${cleanText.length}:${hash >>> 0}`,
       });
       if (myGen !== this.speechGen) {
         if (res.blobUrl) URL.revokeObjectURL(res.blobUrl);
@@ -173,19 +189,20 @@ export class OfflineAudioPlayer extends EventTarget {
       this.loading = false;
       if (res.ok && res.blobUrl) {
         this.currentSubtitle = "Gemini 真人语音朗读";
-        this.#playAudioSrc(res.blobUrl, true);
+        this.#playAudioSrc(res.blobUrl, true, myGen);
         return;
       }
     }
 
     this.currentSubtitle = "本地语音朗读";
-    this.#speakSegments([text], useLang);
+    this.#speakSegments([cleanText], useLang);
   }
 
   #playAudioSrc(src, isBlob, expectedGen = this.speechGen) {
     this.#revokeBlob();
     if (isBlob) this.activeBlobUrl = src;
     this.usingSpeech = false;
+    this.audioEl.defaultPlaybackRate = this.rate;
     this.audioEl.src = src;
     this.audioEl.playbackRate = this.rate;
     this.playing = true;
@@ -195,7 +212,9 @@ export class OfflineAudioPlayer extends EventTarget {
     this.audioEl.play().catch(() => {
       // Ignore AbortError caused by explicit stop() or museum switch
       if (expectedGen !== this.speechGen || !this.playing) return;
-      if (this.currentArtwork && (this.currentArtwork.hook || this.currentArtwork.hookEn)) {
+      if (this.currentSpeakText) {
+        this.#speakSegments([this.currentSpeakText], this.currentLang);
+      } else if (this.currentArtwork && (this.currentArtwork.hook || this.currentArtwork.hookEn)) {
         this.#speakSegments(
           this.#buildSegments(this.currentArtwork, this.currentTier, this.currentLang),
           this.currentLang
@@ -378,6 +397,7 @@ export class OfflineAudioPlayer extends EventTarget {
     this.playing = false;
     this.paused = false;
     this.loading = false;
+    this.currentSpeakText = "";
     this.queue = [];
     this.queueIdx = 0;
     this.speechGen += 1;
@@ -385,7 +405,13 @@ export class OfflineAudioPlayer extends EventTarget {
       window.speechSynthesis.cancel();
     }
     this.audioEl.pause();
-    this.audioEl.currentTime = 0;
+    try {
+      this.audioEl.currentTime = 0;
+    } catch (_err) {
+      // Ignore InvalidStateError when no media is loaded
+    }
+    this.audioEl.removeAttribute("src");
+    this.audioEl.load();
     this.#revokeBlob();
     this.#emit();
   }
@@ -394,6 +420,7 @@ export class OfflineAudioPlayer extends EventTarget {
     this.playing = false;
     this.paused = false;
     this.loading = false;
+    this.#revokeBlob();
     this.#emit();
   }
 

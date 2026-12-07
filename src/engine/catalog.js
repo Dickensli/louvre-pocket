@@ -114,7 +114,7 @@ export class MuseumCatalog {
     if (this.fullIndex) return this.fullIndex;
     if (!this.fullIndexPromise && this.museumConfig) {
       const targetMuseumId = this.museumConfig.id;
-      this.fullIndexPromise = this.#fetchJson(
+      const pending = this.#fetchJson(
         resolveMuseumPath(this.museumConfig, "data/catalog_index.json")
       )
         .then((rows) => {
@@ -123,10 +123,13 @@ export class MuseumCatalog {
           return this.fullIndex;
         })
         .catch(() => {
-          if (this.museumConfig?.id !== targetMuseumId) return [];
-          this.fullIndex = [];
-          return this.fullIndex;
+          // Do not permanently poison fullIndex with [] on a transient offline/network error
+          if (this.fullIndexPromise === pending) {
+            this.fullIndexPromise = null;
+          }
+          return [];
         });
+      this.fullIndexPromise = pending;
     }
     return this.fullIndexPromise || [];
   }
