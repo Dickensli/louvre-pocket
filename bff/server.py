@@ -439,9 +439,12 @@ async def handle_tts(request: web.Request) -> web.Response:
                 if not audio_part:
                     return web.json_response({"ok": False, "error": "No audio returned"}, status=502, headers=headers)
                 try:
-                    raw = base64.b64decode(audio_part["data"])
+                    b64_clean = re.sub(r"\s+", "", audio_part["data"])
+                    raw = base64.b64decode(b64_clean, validate=True)
                 except Exception:
                     return web.json_response({"ok": False, "error": "Invalid upstream audio payload"}, status=502, headers=headers)
+                if not raw:
+                    return web.json_response({"ok": False, "error": "Empty upstream audio payload"}, status=502, headers=headers)
                 mime_full = str(audio_part.get("mime_type") or audio_part.get("mimeType") or "audio/wav").lower()
                 mime_base = mime_full.split(";", 1)[0].strip()
                 if raw.startswith(b"RIFF"):
@@ -514,9 +517,9 @@ async def handle_voices(request: web.Request) -> web.Response:
 
 
 async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
-    # Enforce strict Origin allowlist to prevent Cross-Site WebSocket Hijacking (CSWSH)
+    # Enforce strict Origin allowlist (including same-origin custom loopback ports) to prevent CSWSH
     origin = request.headers.get("Origin", "").strip()
-    if not origin or origin not in ALLOWED_ORIGINS:
+    if not _is_allowed_origin(request, origin):
         raise web.HTTPForbidden(text="Disallowed WebSocket Origin")
 
     peer = request.remote or "127.0.0.1"

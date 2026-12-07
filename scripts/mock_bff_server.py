@@ -328,11 +328,13 @@ async def send_http(
         404: "Not Found",
         405: "Method Not Allowed",
         413: "Payload Too Large",
+        415: "Unsupported Media Type",
         500: "Internal Server Error",
     }.get(status, "OK")
     hdrs = {
         "Content-Type": content_type,
         "Content-Length": str(len(body)),
+        "Connection": "close",
         "Cache-Control": "no-store",
         "Access-Control-Allow-Origin": f"http://{HOST}:{PORT}",
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
@@ -396,11 +398,19 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             await send_http(writer, 204, "text/plain", b"")
             return
 
-        if method == "POST" and path.startswith("/api/") and "origin" in headers:
-            req_origin = headers.get("origin", "").strip()
+        if method == "POST" and path.startswith("/api/"):
             allowed_post_origins = {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
-            if req_origin not in allowed_post_origins:
+            req_origin = headers.get("origin", "").strip()
+            if "origin" in headers and req_origin not in allowed_post_origins:
                 await send_http(writer, 403, "application/json; charset=utf-8", b'{"ok":false,"error":"Disallowed Origin"}')
+                return
+            sec_fetch_site = headers.get("sec-fetch-site", "").strip().lower()
+            if sec_fetch_site == "cross-site" and req_origin not in allowed_post_origins:
+                await send_http(writer, 403, "application/json; charset=utf-8", b'{"ok":false,"error":"Cross-site POST forbidden"}')
+                return
+            raw_ct = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if raw_ct != "application/json":
+                await send_http(writer, 415, "application/json; charset=utf-8", b'{"ok":false,"error":"Content-Type must be application/json"}')
                 return
 
         if path == "/api/health" and method in ("GET", "HEAD"):

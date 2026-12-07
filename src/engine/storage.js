@@ -99,6 +99,10 @@ export function sanitizeBffUrl(raw, fallback = "http://127.0.0.1:8787") {
   }
 }
 
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
 export function loadPrefs() {
   try {
     let raw = window.localStorage.getItem(PREF_KEY);
@@ -109,12 +113,13 @@ export function loadPrefs() {
       }
     }
     if (!raw) return { ...DEFAULT_PREFS, lastRoomByMuseum: {} };
-    const parsed = JSON.parse(raw);
+    const parsedRaw = JSON.parse(raw);
+    const parsed = isPlainObject(parsedRaw) ? parsedRaw : {};
     const merged = {
       ...DEFAULT_PREFS,
       ...parsed,
       lastRoomByMuseum:
-        parsed.lastRoomByMuseum && typeof parsed.lastRoomByMuseum === "object"
+        isPlainObject(parsed.lastRoomByMuseum)
           ? { ...parsed.lastRoomByMuseum }
           : {},
       apiKey: undefined,
@@ -186,7 +191,7 @@ function loadAllJournalsMap() {
     const raw = window.localStorage.getItem(JOURNALS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") return parsed;
+      if (isPlainObject(parsed)) return parsed;
     }
   } catch (_err) {
     // Ignore malformed JSON
@@ -200,7 +205,8 @@ export function loadMuseumJournal(museumId, defaultRoom = "703") {
   let parsed = all[id];
 
   // One-time read fallback from legacy single-museum keys
-  if (!parsed) {
+  if (!isPlainObject(parsed)) {
+    parsed = null;
     const legacyKeys =
       id === "louvre"
         ? LEGACY_LOUVRE_JOURNAL_KEYS
@@ -211,8 +217,11 @@ export function loadMuseumJournal(museumId, defaultRoom = "703") {
       try {
         const raw = window.localStorage.getItem(lk);
         if (raw) {
-          parsed = JSON.parse(raw);
-          break;
+          const cand = JSON.parse(raw);
+          if (isPlainObject(cand)) {
+            parsed = cand;
+            break;
+          }
         }
       } catch (_err) {
         // Ignore
@@ -220,7 +229,7 @@ export function loadMuseumJournal(museumId, defaultRoom = "703") {
     }
   }
 
-  if (!parsed || typeof parsed !== "object") {
+  if (!isPlainObject(parsed)) {
     return makeDefaultJournal(defaultRoom);
   }
   return {
@@ -232,10 +241,7 @@ export function loadMuseumJournal(museumId, defaultRoom = "703") {
     visitedArtworks: Array.isArray(parsed.visitedArtworks) ? parsed.visitedArtworks : [],
     completedStops: Array.isArray(parsed.completedStops) ? parsed.completedStops : [],
     qaLog: Array.isArray(parsed.qaLog) ? parsed.qaLog : [],
-    artworkChats:
-      parsed.artworkChats && typeof parsed.artworkChats === "object"
-        ? parsed.artworkChats
-        : {},
+    artworkChats: isPlainObject(parsed.artworkChats) ? parsed.artworkChats : {},
   };
 }
 
@@ -246,7 +252,8 @@ export function saveMuseumJournal(museumId, journal) {
     // Strip heavy base64 retry photo payloads before persisting to localStorage (5MB quota safe);
     // in-session retries remain intact on the live `journal` object in RAM.
     const sanitizedChats = {};
-    for (const [artKey, msgs] of Object.entries(journal?.artworkChats || {})) {
+    const rawChats = isPlainObject(journal?.artworkChats) ? journal.artworkChats : {};
+    for (const [artKey, msgs] of Object.entries(rawChats)) {
       if (!Array.isArray(msgs)) continue;
       sanitizedChats[artKey] = msgs.map((m) =>
         m && m.retryPhotoB64 ? { ...m, retryPhotoB64: "" } : m

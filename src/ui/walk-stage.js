@@ -225,7 +225,10 @@ export class WalkStageView {
     const ok = synthetic
       ? await this.ctx.camera.startSyntheticFeed(this.videoEl, art)
       : await this.ctx.camera.start(this.videoEl);
-    if (myEpoch !== this.cameraEpoch || !this.cameraOpen) {
+    if (myEpoch !== this.cameraEpoch) {
+      return false;
+    }
+    if (!this.cameraOpen) {
       this.ctx.camera.stop(true);
       return false;
     }
@@ -279,7 +282,10 @@ export class WalkStageView {
       waitReady: true,
       roomArtworks: peers,
     });
-    if (myEpoch !== this.liveEpoch || !this.liveActive) {
+    if (myEpoch !== this.liveEpoch) {
+      return false;
+    }
+    if (!this.liveActive) {
       this.ctx.live.disconnect();
       return false;
     }
@@ -299,8 +305,12 @@ export class WalkStageView {
 
     // Automatically open hands-free continuous mic (no press-and-hold needed!)
     const micOk = skipMic ? false : await this.ctx.live.startMic({ muted: false });
-    if (myEpoch !== this.liveEpoch || !this.liveActive) {
+    if (myEpoch !== this.liveEpoch) {
+      return false;
+    }
+    if (!this.liveActive) {
       this.ctx.live.stopMic();
+      this.ctx.live.disconnect();
       return false;
     }
     this.liveSubtitle = micOk
@@ -414,9 +424,17 @@ export class WalkStageView {
       });
       filterInput.addEventListener("input", () => {
         const prevSelectedId = this.selectedArtworkId;
+        const hadFocusedCatalog = Boolean(this.focusedCatalogItem);
         this.inRoomFilter = filterInput.value;
+        if (hadFocusedCatalog) {
+          this.focusedCatalogItem = null;
+          this.highlightedCatalogArk = "";
+        }
         this.#renderArtworkSection(artSectionHost, room, allRoomArts, langMode, isClosed);
-        if (this.selectedArtworkId !== prevSelectedId) {
+        if (hadFocusedCatalog && this.selectedArtworkId === prevSelectedId) {
+          this.ctx.onArtworkFocus(this.getActiveArtwork());
+        }
+        if (hadFocusedCatalog || this.selectedArtworkId !== prevSelectedId) {
           this.liveSubtitle = "";
           this.liveUserText = "";
           this.renderChatSheet();

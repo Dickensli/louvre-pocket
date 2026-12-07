@@ -49,6 +49,7 @@ class MuseumApp {
     this.currentArtwork = null;
     this.lastUserQuestion = "";
     this.userTurnLogged = false;
+    this.liveTurnContext = null;
     this.gpsSuggestionDismissedWing = "";
     this.modalCleanup = null;
 
@@ -220,11 +221,19 @@ class MuseumApp {
     this.walkStage?.closeCameraInline();
     this.lastUserQuestion = "";
     this.userTurnLogged = false;
+    this.liveTurnContext = null;
 
-    const nextCfg = await this.registry.loadMuseumConfig(museumId);
-    if (myEpoch !== this.museumSwitchEpoch) return false;
-    await this.catalog.loadMuseum(nextCfg);
-    if (myEpoch !== this.museumSwitchEpoch) return false;
+    let nextCfg;
+    try {
+      nextCfg = await this.registry.loadMuseumConfig(museumId);
+      if (myEpoch !== this.museumSwitchEpoch) return false;
+      await this.catalog.loadMuseum(nextCfg);
+      if (myEpoch !== this.museumSwitchEpoch) return false;
+    } catch (_err) {
+      if (myEpoch !== this.museumSwitchEpoch) return false;
+      showToast("切换博物馆失败，请检查网络连接后重试", 3400);
+      return false;
+    }
 
     this.museum = nextCfg;
     this.gpsSuggestionDismissedWing = "";
@@ -465,6 +474,7 @@ class MuseumApp {
       if (ev.detail.state === "idle") {
         this.lastUserQuestion = "";
         this.userTurnLogged = false;
+        this.liveTurnContext = null;
         if (this.walkStage) {
           const hadLiveUi =
             this.walkStage.liveActive ||
@@ -504,6 +514,7 @@ class MuseumApp {
 
     this.live.addEventListener("user_text", (ev) => {
       const txt = ev.detail.text || "";
+      this.liveTurnContext = this.#captureLiveTurnContext();
       this.lastUserQuestion = txt;
       this.userTurnLogged = false;
       this.walkStage.setLiveUserText(txt);
@@ -511,6 +522,9 @@ class MuseumApp {
 
     this.live.addEventListener("user_transcript", (ev) => {
       const txt = ev.detail.text || "";
+      if (!this.liveTurnContext) {
+        this.liveTurnContext = this.#captureLiveTurnContext();
+      }
       this.lastUserQuestion = txt;
       this.userTurnLogged = false;
       this.walkStage.setLiveUserText(txt);
@@ -526,14 +540,26 @@ class MuseumApp {
       if (this.audioPlayer.playing || this.audioPlayer.paused || this.audioPlayer.loading) {
         this.audioPlayer.stop();
       }
+      if (!this.liveTurnContext) {
+        this.liveTurnContext = this.#captureLiveTurnContext();
+      }
       this.walkStage.setLiveSubtitle(ev.detail.full);
     });
 
     this.live.addEventListener("turn_done", (ev) => {
       const text = (ev.detail.text || "").trim();
       if (!text) return;
-      const art = this.walkStage.getActiveArtwork() || this.currentArtwork;
-      const chatKey = this.walkStage.getActiveChatKey();
+      const turnCtx = this.liveTurnContext || this.#captureLiveTurnContext();
+      if (turnCtx.museumId && turnCtx.museumId !== (this.museum?.id || "")) {
+        if (!ev.detail.inProgress) {
+          this.lastUserQuestion = "";
+          this.userTurnLogged = false;
+          this.liveTurnContext = null;
+        }
+        return;
+      }
+      const art = turnCtx.artwork;
+      const chatKey = turnCtx.chatKey;
       const question =
         (this.lastUserQuestion || this.walkStage.liveUserText || "").trim() || "🎙️ 实时语音提问";
 
@@ -541,7 +567,7 @@ class MuseumApp {
         this.appendArtworkChat(chatKey, {
           role: "user",
           text: question,
-          hasImage: this.camera.active,
+          hasImage: turnCtx.hasImage,
           source: "live",
         });
         this.userTurnLogged = true;
@@ -551,11 +577,12 @@ class MuseumApp {
         text,
         source: "live",
       });
-      this.#logQa(question, text, art);
+      this.#logQa(question, text, art, turnCtx.roomNum);
 
       if (!ev.detail.inProgress) {
         this.lastUserQuestion = "";
         this.userTurnLogged = false;
+        this.liveTurnContext = null;
         this.walkStage.liveUserText = "";
         this.walkStage.liveSubtitle = "";
       }
@@ -565,6 +592,7 @@ class MuseumApp {
     this.live.addEventListener("interrupted", () => {
       this.lastUserQuestion = "";
       this.userTurnLogged = false;
+      this.liveTurnContext = null;
       this.walkStage.liveUserText = "";
       this.walkStage.liveSubtitle = "";
       this.walkStage.thinkingActive = false;
@@ -574,6 +602,7 @@ class MuseumApp {
     this.live.addEventListener("turn_idle", () => {
       this.lastUserQuestion = "";
       this.userTurnLogged = false;
+      this.liveTurnContext = null;
       this.walkStage.liveUserText = "";
       this.walkStage.liveSubtitle = "";
       this.walkStage.thinkingActive = false;
@@ -855,7 +884,11 @@ class MuseumApp {
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, "0");
     const mm = String(now.getMinutes()).padStart(2, "0");
-    if (!this.journal.artworkChats || typeof this.journal.artworkChats !== "object") {
+    if (
+      !this.journal.artworkChats ||
+      typeof this.journal.artworkChats !== "object" ||
+      Array.isArray(this.journal.artworkChats)
+    ) {
       this.journal.artworkChats = {};
     }
     const list = Array.isArray(this.journal.artworkChats[artId])
@@ -1230,14 +1263,24 @@ class MuseumApp {
     }
   }
 
-  #logQa(q, a, art) {
+  #captureLiveTurnContext() {
+    return {
+      museumId: this.museum?.id || "",
+      roomNum: this.positioning.getRoom()?.room || "",
+      artwork: this.walkStage?.getActiveArtwork() || this.currentArtwork,
+      chatKey: this.walkStage?.getActiveChatKey() || "",
+      hasImage: Boolean(this.camera?.active),
+    };
+  }
+
+  #logQa(q, a, art, roomNumOverride = "") {
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, "0");
     const mm = String(now.getMinutes()).padStart(2, "0");
     this.journal.qaLog = (this.journal.qaLog || []).slice(-99);
     this.journal.qaLog.push({
       time: `${hh}:${mm}`,
-      room: this.positioning.getRoom()?.room || "",
+      room: roomNumOverride || this.positioning.getRoom()?.room || "",
       artwork: art ? art.titleZh || art.titleEn : "",
       q,
       a,

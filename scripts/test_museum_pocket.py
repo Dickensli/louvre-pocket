@@ -345,9 +345,26 @@ async def test_bff_security():
                     assert rt_mime.status == 502, f"Expected 502 on unsafe TTS mime {bad_mime!r}, got {rt_mime.status}"
                     assert "X-Injected" not in rt_mime.headers
 
+                # /api/tts must reject invalid or empty upstream base64 with 502 (never 200 0-byte audio)
+                for bad_b64 in ("!!!!", "   ", "not*valid*b64"):
+                    upstream_state["tts"] = {
+                        "steps": [{
+                            "type": "model_output",
+                            "content": [{
+                                "type": "audio",
+                                "data": bad_b64,
+                                "mime_type": "audio/wav",
+                            }],
+                        }]
+                    }
+                    rt_b64 = await client.post("/api/tts", json={"text": "hello"})
+                    assert rt_b64.status == 502, f"Expected 502 on invalid TTS base64 {bad_b64!r}, got {rt_b64.status}"
+
+                # /ws/live must allow same-origin custom loopback port and propagate upstream close code 1008
+                same_origin = f"http://127.0.0.1:{client.server.port}"
                 async with client.ws_connect(
                     "/ws/live",
-                    headers={"Origin": "http://127.0.0.1:8787"},
+                    headers={"Origin": same_origin},
                     protocols=("museum-bff.v1",),
                 ) as ws:
                     await ws.receive(timeout=3)
@@ -421,10 +438,33 @@ async def test_mock_bff_contract():
             rb = await raw_http(f"GET {bad} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
             assert b"404 Not Found" in rb[:35], f"Expected 404 for {bad[:48]}, got {rb[:50]!r}"
 
-        # Malformed JSON WS frames must not crash /ws/live
+        # Malformed JSON WS frames, HTTP/1.1 Connection: close keep-alive pooling & POST CSRF checks
         try:
             from aiohttp import ClientSession, WSMsgType
             async with ClientSession() as sess:
+                base = f"http://127.0.0.1:{port}"
+                # Sequential pooled requests must succeed cleanly (Connection: close advertised)
+                async with sess.get(f"{base}/api/health") as r1:
+                    assert r1.status == 200
+                    assert r1.headers.get("Connection", "").lower() == "close"
+                    await r1.json()
+                async with sess.post(f"{base}/api/sim/fault", json={"action": "normal"}) as r2:
+                    assert r2.status == 200
+                    await r2.json()
+                # Cross-site / non-JSON POST CSRF protection
+                async with sess.post(
+                    f"{base}/api/snap",
+                    data='{"prompt":"hi"}',
+                    headers={"Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+                ) as r_xsite:
+                    assert r_xsite.status == 403, f"Expected 403 on cross-site POST /api/snap, got {r_xsite.status}"
+                async with sess.post(
+                    f"{base}/api/snap",
+                    data='{"prompt":"hi"}',
+                    headers={"Content-Type": "text/plain"},
+                ) as r_plain:
+                    assert r_plain.status == 415, f"Expected 415 on text/plain POST /api/snap, got {r_plain.status}"
+
                 for bad_frame in ("null", "[]", '{"setup": null}', '{"clientContent": {"turns": [null]}}'):
                     async with sess.ws_connect(
                         f"ws://127.0.0.1:{port}/ws/live",
@@ -458,15 +498,21 @@ def test_frontend_regression_guards():
     map_js = (ROOT / "src" / "ui" / "map-view.js").read_text(encoding="utf-8")
 
     assert "export function sanitizeBffUrl" in storage_js and "new URL(" in storage_js
+    assert "function isPlainObject(v)" in storage_js and "!Array.isArray(v)" in storage_js
     assert 'sanitizeBffUrl(rawBff, "")' in settings_js
     assert "this.micStartPromise = null;" in bidi_js and "this.micStartPromise === startPromise" in bidi_js
     assert "this.setupCompleted = false;" in bidi_js and "if (code === 1000)" in bidi_js
     assert "preferMatchedChatKey: true" in app_js and "this.openArtwork(target)" in app_js
     assert 'this.walkStage.liveSubtitle = ""' in app_js and 'this.walkStage.liveUserText = ""' in app_js
     assert "this.audioPlayer.loading" in app_js
+    assert "this.liveTurnContext = null;" in app_js and "#captureLiveTurnContext()" in app_js
+    assert "切换博物馆失败" in app_js
     assert "this.openCameraInline({ synthetic: this.cameraSynthetic })" in walk_js
     assert "if (this.asrRec !== rec) return;" in walk_js
     assert 'this.inRoomFilter = "";' in walk_js and "this.ctx.live.disconnect();" in walk_js
+    assert "if (myEpoch !== this.liveEpoch) {\n      return false;\n    }" in walk_js
+    assert "if (myEpoch !== this.cameraEpoch) {\n      return false;\n    }" in walk_js
+    assert "const hadFocusedCatalog = Boolean(this.focusedCatalogItem);" in walk_js
     assert "const mySearch = ++searchEpoch;" in locator_js and 'searchResults = { masterpieces: [], catalog: [] };' in locator_js
     assert "svgTextCache.delete(targetKey);" in map_js and 'ct.includes("text/html")' in map_js
     print("  [PASS] frontend regression guards: URL sanitizer, legacy offlineLock sync, mic/ASR/Live/TTS races, locator swap, in-room filter & SVG cache")
