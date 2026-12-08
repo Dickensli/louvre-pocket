@@ -7,6 +7,7 @@
  */
 
 import { createReplicatedVoice, WavMicRecorder } from "../engine/gemini-tts.js";
+import { resolveMuseumPath } from "../museum-registry.js";
 import { APP_VERSION } from "../version.js";
 import {
   clearAllSessionData,
@@ -396,22 +397,59 @@ export function openSettingsModal(modalRoot, ctx) {
       navigator.serviceWorker.controller.postMessage({ type: "VERIFY_OFFLINE_PACK" });
     };
 
-    const prefetchAudio = () => {
+    let allAssetsPromise = null;
+    const collectAllMuseumAssets = () => {
+      if (allAssetsPromise) return allAssetsPromise;
+      allAssetsPromise = (async () => {
+        const audioSet = new Set();
+        const thumbSet = new Set();
+        const addList = (list) => {
+          if (!Array.isArray(list)) return;
+          for (const m of list) {
+            if (!m) continue;
+            if (m.audioUrl) audioSet.add(m.audioUrl);
+            if (m.audioUrlEn) audioSet.add(m.audioUrlEn);
+            if (m.thumb) thumbSet.add(m.thumb);
+          }
+        };
+        addList(ctx.catalog.masterpieces);
+        const museums = ctx.registry?.listMuseums?.() || [];
+        await Promise.all(
+          museums
+            .filter((entry) => entry?.id && entry.id !== ctx.museum?.id)
+            .map(async (entry) => {
+              try {
+                const cfg = await ctx.registry.loadMuseumConfig(entry.id);
+                const resp = await fetch(resolveMuseumPath(cfg, "data/masterpieces.json"));
+                if (resp.ok) {
+                  addList(await resp.json());
+                }
+              } catch (_err) {
+                // Keep active museum assets even if a secondary pack fetch fails offline
+              }
+            })
+        );
+        return { audioUrls: [...audioSet], thumbUrls: [...thumbSet] };
+      })();
+      return allAssetsPromise;
+    };
+
+    const prefetchAudio = async () => {
       if (!("serviceWorker" in navigator) || !navigator.serviceWorker.controller) {
         showToast("Service Worker 未就绪，请先刷新一次页面");
         return;
       }
-      const urls = ctx.catalog.masterpieces
-        .flatMap((m) => [m.audioUrl, m.audioUrlEn])
-        .filter(Boolean);
       prefetchStatusEl.classList.remove("hidden");
-      prefetchStatusEl.textContent = `正在离线锁定 ${urls.length} 条核心名作真人语音 MP3...`;
+      prefetchStatusEl.textContent = "正在整理全部博物馆离线音频清单...";
+      const { audioUrls: urls } = await collectAllMuseumAssets();
+      if (!isOpen) return;
+      prefetchStatusEl.textContent = `正在离线锁定全部 ${urls.length} 条精选语音 MP3...`;
       const onMsg = (ev) => {
         if (ev.data?.type === "AUDIO_PREFETCH_DONE") {
           navigator.serviceWorker.removeEventListener("message", onMsg);
           if (!isOpen) return;
           prefetchStatusEl.classList.remove("hidden");
-          prefetchStatusEl.textContent = `✅ 核心语音离线就绪：${ev.data.cached}/${ev.data.total} 条 MP3 已缓存（断网可秒播）`;
+          prefetchStatusEl.textContent = `✅ 全部语音离线就绪：${ev.data.cached}/${ev.data.total} 条 MP3 已缓存（断网可秒播）`;
         }
       };
       swListeners.push(onMsg);
@@ -419,14 +457,16 @@ export function openSettingsModal(modalRoot, ctx) {
       navigator.serviceWorker.controller.postMessage({ type: "PREFETCH_AUDIO", urls });
     };
 
-    const prefetchThumbs = () => {
+    const prefetchThumbs = async () => {
       if (!("serviceWorker" in navigator) || !navigator.serviceWorker.controller) {
         showToast("Service Worker 未就绪，请先刷新一次页面");
         return;
       }
-      const urls = ctx.catalog.masterpieces.map((m) => m.thumb).filter(Boolean);
       prefetchStatusEl.classList.remove("hidden");
-      prefetchStatusEl.textContent = `正在后台缓存 ${urls.length} 张 Wikimedia 缩略图供断网浏览...`;
+      prefetchStatusEl.textContent = "正在整理全部博物馆缩略图清单...";
+      const { thumbUrls: urls } = await collectAllMuseumAssets();
+      if (!isOpen) return;
+      prefetchStatusEl.textContent = `正在后台缓存全部 ${urls.length} 张 Wikimedia 缩略图供断网浏览...`;
       const onMsg = (ev) => {
         if (ev.data?.type === "THUMBS_PREFETCH_DONE") {
           navigator.serviceWorker.removeEventListener("message", onMsg);
@@ -439,6 +479,23 @@ export function openSettingsModal(modalRoot, ctx) {
       navigator.serviceWorker.addEventListener("message", onMsg);
       navigator.serviceWorker.controller.postMessage({ type: "PREFETCH_THUMBS", urls });
     };
+
+    const multiMuseum = (ctx.registry?.listMuseums?.() || []).length > 1;
+    const prefetchAudioBtn = el(
+      "button",
+      { class: "pill-btn pill-btn-sm pill-btn-gold", type: "button", onClick: prefetchAudio },
+      [`🎧 锁定全部 ${ctx.catalog.masterpieces.filter((m) => m.audioUrl).length}${multiMuseum ? "+" : ""} 条离线 MP3`]
+    );
+    const prefetchThumbsBtn = el(
+      "button",
+      { class: "pill-btn pill-btn-sm pill-btn-ghost", type: "button", onClick: prefetchThumbs },
+      [`🖼️ 缓存 ${ctx.catalog.masterpieces.length}${multiMuseum ? "+" : ""} 张缩略图`]
+    );
+    collectAllMuseumAssets().then(({ audioUrls, thumbUrls }) => {
+      if (!isOpen) return;
+      prefetchAudioBtn.textContent = `🎧 锁定全部 ${audioUrls.length} 条离线 MP3`;
+      prefetchThumbsBtn.textContent = `🖼️ 缓存全部 ${thumbUrls.length} 张缩略图`;
+    });
 
     const header = el("div", { class: "modal-header" }, [
       el("h2", { class: "modal-title", text: "Gemini 4 模型 · 双语语音与离线包设置" }),
@@ -550,10 +607,8 @@ export function openSettingsModal(modalRoot, ctx) {
         prefetchStatusEl,
         el("div", { class: "art-action-row", style: { marginBottom: "0" } }, [
           el("button", { class: "pill-btn pill-btn-sm", type: "button", onClick: verifyOffline }, ["🔍 核验离线包"]),
-          el("button", { class: "pill-btn pill-btn-sm pill-btn-gold", type: "button", onClick: prefetchAudio }, [
-            `🎧 锁定全部 ${ctx.catalog.masterpieces.filter((m) => m.audioUrl).length} 条离线 MP3`,
-          ]),
-          el("button", { class: "pill-btn pill-btn-sm pill-btn-ghost", type: "button", onClick: prefetchThumbs }, [`🖼️ 缓存 ${ctx.catalog.masterpieces.length} 张缩略图`]),
+          prefetchAudioBtn,
+          prefetchThumbsBtn,
         ]),
       ]),
       el("div", {

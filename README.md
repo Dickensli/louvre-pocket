@@ -8,8 +8,8 @@ An open-source, offline-first solo AI & AR museum guide PWA designed for walking
 
 One shared web engine powers multiple museums through drop-in **Museum Content Packs** (`museums/<id>/`). Bundled out of the box:
 
-- **Musée du Louvre (Paris)** — 4 interactive floorplans (`-1F` to `2F`), 180 curated bilingual masterpieces, 26,912 searchable catalog items, 40 pre-generated offline audio guides, 3-hour anti-lost route, and on-device visual fingerprints.
-- **Musée d'Orsay (Paris)** — 3 interactive floorplans (`5F`, `2F`, `0F`), 85 curated bilingual masterpieces, 5,159 searchable catalog items, 30 pre-generated offline audio guides, Winter 2026 40th-anniversary exhibitions (including Bartholdi Room 69 & Caillebotte Room 32), verified global loan advisories, and on-device visual fingerprints.
+- **Musée du Louvre (Paris)** — 4 interactive floorplans (`-1F` to `2F`), 180 curated bilingual masterpieces, 26,912 searchable catalog items, 180 pre-generated offline audio guides, 3-hour anti-lost route, and on-device visual fingerprints.
+- **Musée d'Orsay (Paris)** — 3 interactive floorplans (`5F`, `2F`, `0F`), 85 curated bilingual masterpieces, 5,159 searchable catalog items, 85 pre-generated offline audio guides, Winter 2026 40th-anniversary exhibitions (including Bartholdi Room 69 & Caillebotte Room 32), verified global loan advisories, and on-device visual fingerprints.
 
 ---
 

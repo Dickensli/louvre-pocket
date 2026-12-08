@@ -1,5 +1,5 @@
 // Museum Pocket Service Worker — Multi-Museum Offline-First Cache + Audio/TTS Preservation
-const CACHE_VERSION = "museum-pocket-v2-r1";
+const CACHE_VERSION = "museum-pocket-v2-r2";
 const THUMB_CACHE = "museum-thumbs-v1";
 const AUDIO_CACHE = "museum-audio-v1";
 const TTS_CACHE = "museum-tts-v1";
@@ -254,7 +254,7 @@ self.addEventListener("message", (event) => {
       (async () => {
         const cache = await caches.open(AUDIO_CACHE);
         let done = 0;
-        const urls = event.data.urls.slice(0, 400);
+        const urls = event.data.urls.slice(0, 600);
         const audioPathRx = /^\.\/(?:museums\/[a-z0-9_-]+\/audio|assets\/audio)\/[A-Za-z0-9_.-]+\.mp3$/;
         for (const u of urls) {
           if (typeof u !== "string" || u.includes("..") || !audioPathRx.test(u)) continue;
@@ -289,7 +289,7 @@ self.addEventListener("message", (event) => {
       (async () => {
         const cache = await caches.open(THUMB_CACHE);
         let done = 0;
-        const urls = event.data.urls.slice(0, 200);
+        const urls = event.data.urls.slice(0, 600);
         for (const u of urls) {
           if (typeof u !== "string") continue;
           let parsedThumb;
