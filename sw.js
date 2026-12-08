@@ -1,5 +1,5 @@
 // Museum Pocket Service Worker — Multi-Museum Offline-First Cache + Audio/TTS Preservation
-const CACHE_VERSION = "museum-pocket-v2-r2";
+const CACHE_VERSION = "museum-pocket-v2-r3";
 const THUMB_CACHE = "museum-thumbs-v1";
 const AUDIO_CACHE = "museum-audio-v1";
 const TTS_CACHE = "museum-tts-v1";

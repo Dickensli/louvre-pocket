@@ -217,6 +217,29 @@ class MuseumApp {
       }, 200);
     });
 
+    const isStandalone =
+      window.navigator?.standalone === true ||
+      window.matchMedia?.("(display-mode: standalone)").matches;
+    if (isStandalone) {
+      let resetTimer = null;
+      const scheduleStandaloneScrollReset = () => {
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(() => {
+          const active = document.activeElement;
+          const editing =
+            active &&
+            (active.tagName === "INPUT" ||
+              active.tagName === "TEXTAREA" ||
+              active.isContentEditable);
+          if (!editing && (window.scrollX !== 0 || window.scrollY !== 0)) {
+            window.scrollTo(0, 0);
+          }
+        }, 120);
+      };
+      window.addEventListener("focusout", scheduleStandaloneScrollReset);
+      window.visualViewport?.addEventListener("resize", scheduleStandaloneScrollReset);
+    }
+
     if (this.prefs.gpsAutoSuggest) {
       this.positioning.startGentleGpsWatch();
     }
