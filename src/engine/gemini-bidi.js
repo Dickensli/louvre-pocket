@@ -18,7 +18,7 @@ import {
   resolveLiveWebSocketConfig,
 } from "./transport.js";
 
-const LIVE_PHOTO_VIA_CLIENT_CONTENT = false;
+const LIVE_PHOTO_VIA_CLIENT_CONTENT = true;
 
 function bytesToBase64(uint8) {
   let bin = "";

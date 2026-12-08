@@ -48,6 +48,7 @@ EN_DIGITS_RX = re.compile(r"\b(zero|one|two|three|four|five|six|seven|eight|nine
 
 def mask_secrets(text: str) -> str:
     s = re.sub(r"AIza[0-9A-Za-z_-]{8,}", "AIza***", str(text or ""))
+    s = re.sub(r"AQ\.[0-9A-Za-z._-]{10,}", "AQ.***", s)
     return re.sub(r"([?&]key=)[^&\s\"']+", r"\1***", s, flags=re.I)
 
 
@@ -187,6 +188,61 @@ def ws_url_for(base_url: str, key: str) -> str:
     )
 
 
+def decode_ws_json(msg) -> dict | None:
+    if msg.type == WSMsgType.TEXT:
+        raw = msg.data
+    elif msg.type == WSMsgType.BINARY:
+        raw = msg.data.decode("utf-8", errors="replace")
+    else:
+        return None
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+async def post_generate_with_fallback(
+    session: ClientSession,
+    base: str,
+    headers: dict,
+    payload: dict,
+    models: tuple[str, ...] = ("gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"),
+) -> tuple[int, dict, str, list[str], str]:
+    skipped_503: list[str] = []
+    last_status = 0
+    last_data: dict = {}
+    last_model = models[-1] if models else ""
+    last_err = ""
+    for idx, model_name in enumerate(models):
+        last_model = model_name
+        async with session.post(
+            f"{base}/v1beta/models/{model_name}:generateContent",
+            headers=headers,
+            json=payload,
+        ) as r:
+            last_status = r.status
+            try:
+                parsed = await r.json(content_type=None)
+                last_data = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                last_data = {}
+            err_obj = last_data.get("error")
+            last_err = str(err_obj.get("message") or "") if isinstance(err_obj, dict) else ""
+            if r.status == 503 and idx + 1 < len(models):
+                skipped_503.append(model_name)
+                continue
+            return last_status, last_data, model_name, skipped_503, last_err
+    return last_status, last_data, last_model, skipped_503, last_err
+
+
+def format_model_detail(used_model: str, skipped_503: list[str]) -> str:
+    extra = f"model={used_model}"
+    if skipped_503:
+        extra += f", fallback_from={skipped_503}"
+    return extra
+
+
 async def live_connect_and_setup(session: ClientSession, base_url: str, key: str):
     ws = await session.ws_connect(ws_url_for(base_url, key), heartbeat=15.0)
     try:
@@ -206,12 +262,11 @@ async def live_connect_and_setup(session: ClientSession, base_url: str, key: str
         )
         while True:
             msg = await asyncio.wait_for(ws.receive(), timeout=15.0)
-            if msg.type == WSMsgType.TEXT:
-                obj = json.loads(msg.data)
-                if "setupComplete" in obj:
-                    return ws
-            elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
-                raise RuntimeError(f"WS closed during setup: {msg.type} {msg.data}")
+            if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                raise RuntimeError(f"WS closed during setup: {msg.type} code={ws.close_code} {msg.data} {getattr(msg, 'extra', '')}")
+            obj = decode_ws_json(msg)
+            if obj and "setupComplete" in obj:
+                return ws
     except Exception:
         if not ws.closed:
             await ws.close()
@@ -236,11 +291,11 @@ async def collect_live_turn(ws, timeout_s: float = 25.0):
         except asyncio.TimeoutError:
             timed_out = True
             break
-        if msg.type != WSMsgType.TEXT:
-            if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
-                break
+        if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+            break
+        obj = decode_ws_json(msg)
+        if obj is None:
             continue
-        obj = json.loads(msg.data)
         sc = obj.get("serverContent")
         if not isinstance(sc, dict):
             continue
@@ -331,43 +386,51 @@ async def run_probe(base_url: str, key: str) -> dict:
 
         # 2. text_new
         try:
-            async with session.post(
-                f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
-                headers=headers,
-                json={
+            status, data, used_model, skipped_503, err_msg = await post_generate_with_fallback(
+                session,
+                base,
+                headers,
+                {
                     "contents": [{"role": "user", "parts": [{"text": "请用一句话介绍卢浮宫的《蒙娜丽莎》。"}]}],
                     "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
                 },
-            ) as r:
-                data = await r.json()
-                txt = extract_gen_text(data)
-                record("text_new", True, r.status == 200 and len(txt) > 5, f"status={r.status}, len={len(txt)}")
+            )
+            txt = extract_gen_text(data)
+            ok = status == 200 and len(txt) > 5
+            detail = f"status={status}, len={len(txt)}, {format_model_detail(used_model, skipped_503)}"
+            if not ok and err_msg:
+                detail += f", err={err_msg[:100]}"
+            record("text_new", True, ok, detail)
         except Exception as exc:
             record("text_new", True, False, str(exc))
 
         # 3. text_old (informational)
         try:
-            async with session.post(
-                f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
-                headers=headers,
-                json={
+            status, data, used_model, skipped_503, err_msg = await post_generate_with_fallback(
+                session,
+                base,
+                headers,
+                {
                     "contents": [{"role": "user", "parts": [{"text": "请详细介绍卢浮宫《蒙娜丽莎》的历史背景与艺术价值。"}]}],
                     "generationConfig": {"maxOutputTokens": 560},
                 },
-            ) as r:
-                data = await r.json()
-                txt = extract_gen_text(data)
-                fr = (data.get("candidates") or [{}])[0].get("finishReason", "")
-                record("text_old", False, not txt, f"status={r.status}, finishReason={fr}, len={len(txt)}")
+            )
+            txt = extract_gen_text(data)
+            fr = (data.get("candidates") or [{}])[0].get("finishReason", "")
+            detail = f"status={status}, finishReason={fr}, len={len(txt)}, {format_model_detail(used_model, skipped_503)}"
+            if err_msg:
+                detail += f", err={err_msg[:100]}"
+            record("text_old", False, not txt, detail)
         except Exception as exc:
             record("text_old", False, False, str(exc))
 
         # 4. text_history
         try:
-            async with session.post(
-                f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
-                headers=headers,
-                json={
+            status, data, used_model, skipped_503, err_msg = await post_generate_with_fallback(
+                session,
+                base,
+                headers,
+                {
                     "contents": [
                         {"role": "user", "parts": [{"text": "请记住暗号是蓝孔雀，只需回复“记住了”。"}]},
                         {"role": "model", "parts": [{"text": "记住了。"}]},
@@ -375,10 +438,13 @@ async def run_probe(base_url: str, key: str) -> dict:
                     ],
                     "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
                 },
-            ) as r:
-                data = await r.json()
-                txt = extract_gen_text(data)
-                record("text_history", True, r.status == 200 and "蓝孔雀" in txt, f"reply={txt[:60]}")
+            )
+            txt = extract_gen_text(data)
+            ok = status == 200 and "蓝孔雀" in txt
+            detail = f"reply={txt[:60]}, {format_model_detail(used_model, skipped_503)}"
+            if not ok:
+                detail = f"status={status}, " + detail + (f", err={err_msg[:100]}" if err_msg else "")
+            record("text_history", True, ok, detail)
         except Exception as exc:
             record("text_history", True, False, str(exc))
 
@@ -386,10 +452,11 @@ async def run_probe(base_url: str, key: str) -> dict:
         try:
             jpg = make_digit_jpeg_bytes("4729", append_mock_tag=is_mock)
             b64_jpg = base64.b64encode(jpg).decode("ascii")
-            async with session.post(
-                f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
-                headers=headers,
-                json={
+            status, data, used_model, skipped_503, err_msg = await post_generate_with_fallback(
+                session,
+                base,
+                headers,
+                {
                     "contents": [
                         {
                             "role": "user",
@@ -401,14 +468,17 @@ async def run_probe(base_url: str, key: str) -> dict:
                     ],
                     "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
                 },
-            ) as r:
-                data = await r.json()
-                txt = extract_gen_text(data)
-                record("image_digits", True, r.status == 200 and "4729" in normalize_digits(txt), f"reply={txt[:60]}")
+            )
+            txt = extract_gen_text(data)
+            ok = status == 200 and "4729" in normalize_digits(txt)
+            detail = f"reply={txt[:60]}, {format_model_detail(used_model, skipped_503)}"
+            if not ok:
+                detail = f"status={status}, " + detail + (f", err={err_msg[:100]}" if err_msg else "")
+            record("image_digits", True, ok, detail)
         except Exception as exc:
             record("image_digits", True, False, str(exc))
 
-        # 6. transcribe (primary, bare-name, hydrogen fallback)
+        # 6. transcribe (primary, bare-name, hydrogen/flash fallback)
         try:
             wav_bytes = make_speech_wav_16k(5)
             wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
@@ -431,10 +501,11 @@ async def run_probe(base_url: str, key: str) -> dict:
                             tx_text = txt
                             break
             if not winner:
-                async with session.post(
-                    f"{base}/v1beta/models/gemini-4-hydrogen:generateContent",
-                    headers=headers,
-                    json={
+                status, data, used_model, skipped_503, _err_msg = await post_generate_with_fallback(
+                    session,
+                    base,
+                    headers,
+                    {
                         "contents": [
                             {
                                 "role": "user",
@@ -446,12 +517,12 @@ async def run_probe(base_url: str, key: str) -> dict:
                         ],
                         "generationConfig": {"maxOutputTokens": 4096, "thinkingConfig": {"thinkingLevel": "low"}},
                     },
-                ) as r:
-                    if r.status == 200:
-                        txt = extract_gen_text(await r.json())
-                        if txt:
-                            winner = "hydrogen-fallback"
-                            tx_text = txt
+                )
+                if status == 200:
+                    txt = extract_gen_text(data)
+                    if txt:
+                        winner = f"fallback({used_model})"
+                        tx_text = txt
             record("transcribe", True, bool(winner and tx_text), f"via={winner or 'none'}, text={tx_text[:50]}")
         except Exception as exc:
             record("transcribe", True, False, str(exc))
@@ -601,9 +672,9 @@ async def run_probe(base_url: str, key: str) -> dict:
                     break
                 if m.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                     break
-                if m.type != WSMsgType.TEXT:
+                obj = decode_ws_json(m)
+                if obj is None:
                     continue
-                obj = json.loads(m.data)
                 sc = obj.get("serverContent") or {}
                 parts = (sc.get("modelTurn") or {}).get("parts") or []
                 if any(isinstance(p, dict) and p.get("inlineData") for p in parts):

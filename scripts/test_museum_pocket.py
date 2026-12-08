@@ -155,7 +155,7 @@ def test_sw_precache():
 
 
 def test_security_and_hygiene():
-    key_rx = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z]{20,}|ghp_[0-9A-Za-z]{20,}|Bearer\s+[A-Za-z0-9._-]{20,})")
+    key_rx = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z._-]{20,}|sk-[0-9A-Za-z]{20,}|ghp_[0-9A-Za-z]{20,}|Bearer\s+[A-Za-z0-9._-]{20,})")
     internal_rx = re.compile(r"\b(daikon|loas|google3|g3doc|corp\.google|citc|borg|pixel fold|deepmind)\b|@google\.com", re.I)
     personal_rx = re.compile(r"(Maison Albar|Restaurant Auguste|布鲁塞尔|12/9[–-]12/12|12/16|12/18|2026\.12\.16|计划\s+重开|刚2026|如果不赶游船|你 .* 在伦敦|你 .* 下午 16:00)", re.I)
     xss_rx = re.compile(r"\b(eval|Function|document\.write|alert|confirm|prompt)\s*\(|\.(innerHTML|outerHTML)\s*=")
@@ -269,7 +269,9 @@ async def test_bff_security():
 
         upstream_state = {"snap": {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}, "tts": {"steps": []}}
 
-        async def mock_gen(_req):
+        async def mock_gen(req):
+            if "gemini-4-hydrogen" in req.path and upstream_state.get("hydrogen_503"):
+                return web.json_response({"error": {"code": 503, "message": "Overloaded"}}, status=503)
             return web.json_response(upstream_state["snap"])
 
         async def mock_tts(_req):
@@ -312,6 +314,16 @@ async def test_bff_security():
                 upstream_state["snap"] = {"candidates": [{"content": "not-a-dict"}]}
                 rs_bad_up = await client.post("/api/snap", json={"prompt": "hi"})
                 assert rs_bad_up.status in (200, 502), f"Unexpected {rs_bad_up.status} on non-dict upstream content"
+
+                upstream_state["hydrogen_503"] = True
+                upstream_state["snap"] = {"candidates": [{"content": {"parts": [{"text": "fallback ok"}]}}]}
+                try:
+                    rs_503_fb = await client.post("/api/snap", json={"prompt": "hi"})
+                    assert rs_503_fb.status == 200, f"Expected 200 failover on 503, got {rs_503_fb.status}"
+                    rs_503_body = await rs_503_fb.json()
+                    assert rs_503_body.get("ok") is True and rs_503_body.get("answer") == "fallback ok"
+                finally:
+                    upstream_state["hydrogen_503"] = False
 
                 upstream_state["tts"] = {"steps": [None]}
                 rt_bad1 = await client.post("/api/tts", json={"text": "hello"})

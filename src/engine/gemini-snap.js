@@ -11,14 +11,19 @@
 
 import {
   buildMuseumSystemInstruction,
+  getDirectApiBase,
   resolveSnapHttpConfig,
 } from "./transport.js";
 
 const CALL_TIMEOUT_MS = 45000;
+const SNAP_OVERLOAD_FALLBACKS = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"];
+const OVERLOAD_COOLDOWN_MS = 60000;
+const overloadedModelUntil = new Map();
 
 function maskSecrets(text) {
   return String(text || "")
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, "AIza***")
+    .replace(/AQ\.[0-9A-Za-z._-]{10,}/g, "AQ.***")
     .replace(/([?&]key=)[^&\s"']+/gi, "$1***");
 }
 
@@ -267,15 +272,37 @@ export async function askSnapQuestion({
   });
 
   const modelName = prefs.snapModelName || "gemini-4-hydrogen";
+  const now = Date.now();
+  const baseCandidates =
+    cfg.mode === "3p-direct"
+      ? [modelName, ...SNAP_OVERLOAD_FALLBACKS.filter((m) => m !== modelName)]
+      : [modelName];
+  const healthy = [];
+  const cooling = [];
+  for (const m of baseCandidates) {
+    if ((overloadedModelUntil.get(m) || 0) <= now) {
+      healthy.push(m);
+    } else {
+      cooling.push(m);
+    }
+  }
+  const modelCandidates = [...healthy, ...cooling];
+  let modelIdx = 0;
+  const maxCalls = modelCandidates.length + 2;
   let currentBody = req.body;
   let calls = 0;
   let retried400 = false;
   let retriedMaxTokens = false;
 
   try {
-    while (calls < 3) {
+    while (calls < maxCalls) {
       calls += 1;
-      const resp = await postJsonWithTimeout(req.url, req.headers, currentBody);
+      const activeModel = cfg.mode === "3p-direct" ? modelCandidates[modelIdx] : modelName;
+      const activeUrl =
+        cfg.mode === "3p-direct"
+          ? `${getDirectApiBase()}/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`
+          : req.url;
+      const resp = await postJsonWithTimeout(activeUrl, req.headers, currentBody);
       const ct = (resp.headers.get("content-type") || "").toLowerCase();
 
       if (ct.includes("text/html")) {
@@ -293,7 +320,15 @@ export async function askSnapQuestion({
         }
         const apiMsg = errJson?.error?.message || errJson?.error || "";
 
-        if (cfg.mode === "3p-direct" && resp.status === 400 && !retried400 && calls < 3) {
+        if (cfg.mode === "3p-direct" && resp.status === 503) {
+          overloadedModelUntil.set(activeModel, Date.now() + OVERLOAD_COOLDOWN_MS);
+          if (modelIdx + 1 < modelCandidates.length && calls < maxCalls) {
+            modelIdx += 1;
+            continue;
+          }
+        }
+
+        if (cfg.mode === "3p-direct" && resp.status === 400 && !retried400 && calls < maxCalls) {
           retried400 = true;
           currentBody = {
             ...currentBody,
@@ -318,7 +353,7 @@ export async function askSnapQuestion({
             };
           }
         }
-        return mapHttpError(resp.status, apiMsg, modelName);
+        return mapHttpError(resp.status, apiMsg, activeModel);
       }
 
       if (!ct.includes("application/json")) {
@@ -344,7 +379,7 @@ export async function askSnapQuestion({
           cfg.mode === "3p-direct" &&
           finishReason === "MAX_TOKENS" &&
           !retriedMaxTokens &&
-          calls < 3
+          calls < maxCalls
         ) {
           retriedMaxTokens = true;
           const nextGenCfg = { ...(currentBody.generationConfig || {}), maxOutputTokens: 16384 };
@@ -376,7 +411,7 @@ export async function askSnapQuestion({
         if (hit) matchedArtworkId = hit.id;
       }
 
-      return { ok: true, answer, matchedArtworkId };
+      return { ok: true, answer, matchedArtworkId, usedModel: activeModel };
     }
 
     return {

@@ -853,6 +853,9 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             models_payload = {
                 "models": [
                     {"name": "models/gemini-4-hydrogen"},
+                    {"name": "models/gemini-3.6-flash"},
+                    {"name": "models/gemini-3.5-flash"},
+                    {"name": "models/gemini-3.5-flash-lite"},
                     {"name": "models/gemini-4-live"},
                     {"name": "models/gemini-3.8-flash-tts"},
                     {"name": "models/gemini-3.5-transcribe"},
@@ -876,6 +879,9 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             model_name = model_raw[len("models/") :] if model_raw.startswith("models/") else model_raw
             known_models = {
                 "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash",
+                "gemini-3.5-flash-lite",
                 "gemini-4-live",
                 "gemini-3.8-flash-tts",
                 "gemini-3.5-transcribe",

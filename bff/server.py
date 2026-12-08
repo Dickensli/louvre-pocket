@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 BFF_AUTH_TOKEN = os.environ.get("BFF_AUTH_TOKEN", "").strip()
 SNAP_MODEL = os.environ.get("GEMINI_SNAP_MODEL", "gemini-4-hydrogen").strip()
+SNAP_OVERLOAD_FALLBACKS = ("gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite")
 TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts").strip()
 ASR_MODEL = os.environ.get("GEMINI_ASR_MODEL", "gemini-3.5-transcribe").strip()
 PUBLIC_GEMINI_WS = (
@@ -305,18 +306,26 @@ async def handle_snap(request: web.Request) -> web.Response:
     if sys_inst:
         upstream_body["systemInstruction"] = {"parts": [{"text": sys_inst}]}
 
-    url = f"{PUBLIC_GEMINI_HTTP}/{urllib.parse.quote(SNAP_MODEL)}:generateContent"
+    snap_candidates = [SNAP_MODEL] + [m for m in SNAP_OVERLOAD_FALLBACKS if m != SNAP_MODEL]
     timeout = ClientTimeout(total=45)
     retried_400 = False
     retried_max = False
+    model_idx = 0
+    max_attempts = len(snap_candidates) + 2
     try:
         async with ClientSession(timeout=timeout) as session:
-            for _attempt in range(3):
+            for _attempt in range(max_attempts):
+                active_model = snap_candidates[model_idx]
+                url = f"{PUBLIC_GEMINI_HTTP}/{urllib.parse.quote(active_model)}:generateContent"
                 async with session.post(
                     url,
                     headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
                     json=upstream_body,
                 ) as resp:
+                    if resp.status == 503 and model_idx + 1 < len(snap_candidates):
+                        LOGGER.warning("Upstream /api/snap 503 overload on %s, failing over", active_model)
+                        model_idx += 1
+                        continue
                     if resp.status == 400 and not retried_400:
                         retried_400 = True
                         upstream_body["generationConfig"] = {"maxOutputTokens": 8192}

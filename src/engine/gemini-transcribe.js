@@ -13,6 +13,7 @@ const CALL_TIMEOUT_MS = 30000;
 function maskSecrets(text) {
   return String(text || "")
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, "AIza***")
+    .replace(/AQ\.[0-9A-Za-z._-]{10,}/g, "AQ.***")
     .replace(/([?&]key=)[^&\s"']+/gi, "$1***");
 }
 
@@ -229,34 +230,45 @@ export async function transcribePcm16({ prefs, int16 }) {
       }
     }
 
-    // Fallback to gemini-4-hydrogen:generateContent
-    const fbUrl = `${getDirectApiBase()}/v1beta/models/gemini-4-hydrogen:generateContent`;
-    const fbResp = await postJson(fbUrl, cfg.headers, {
-      contents: [
-        {
-          role: "user",
-          parts: [
-            { inlineData: { mimeType: "audio/wav", data: audioBase64 } },
-            { text: "请逐字转写这段语音，只输出转写文本，不要添加任何解释。" },
-          ],
+    // Fallback to gemini-4-hydrogen:generateContent (with 503 overload failover)
+    const fallbackModels = ["gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.5-flash"];
+    let fbResp = null;
+    let fbCt = "";
+    let fbModelUsed = fallbackModels[0];
+    for (let i = 0; i < fallbackModels.length; i += 1) {
+      fbModelUsed = fallbackModels[i];
+      const fbUrl = `${getDirectApiBase()}/v1beta/models/${encodeURIComponent(fbModelUsed)}:generateContent`;
+      fbResp = await postJson(fbUrl, cfg.headers, {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { inlineData: { mimeType: "audio/wav", data: audioBase64 } },
+              { text: "请逐字转写这段语音，只输出转写文本，不要添加任何解释。" },
+            ],
+          },
+        ],
+        generationConfig: {
+          maxOutputTokens: 4096,
+          thinkingConfig: { thinkingLevel: "low" },
         },
-      ],
-      generationConfig: {
-        maxOutputTokens: 4096,
-        thinkingConfig: { thinkingLevel: "low" },
-      },
-    });
-    const fbCt = (fbResp.headers.get("content-type") || "").toLowerCase();
-    if (fbCt.includes("text/html")) {
-      return {
-        ok: false,
-        code: "CAPTIVE_PORTAL",
-        error: "请求被 Wi‑Fi 认证页拦截，请先完成认证或改用流量。",
-      };
+      });
+      fbCt = (fbResp.headers.get("content-type") || "").toLowerCase();
+      if (fbCt.includes("text/html")) {
+        return {
+          ok: false,
+          code: "CAPTIVE_PORTAL",
+          error: "请求被 Wi‑Fi 认证页拦截，请先完成认证或改用流量。",
+        };
+      }
+      if (fbResp.status === 503 && i + 1 < fallbackModels.length) {
+        continue;
+      }
+      break;
     }
-    if (!fbResp.ok) {
-      const fbMsg = await readErrorMessage(fbResp, fbCt);
-      return mapHttpError(fbResp.status || lastStatus, fbMsg || lastMsg, "gemini-4-hydrogen");
+    if (!fbResp || !fbResp.ok) {
+      const fbMsg = fbResp ? await readErrorMessage(fbResp, fbCt) : "";
+      return mapHttpError((fbResp && fbResp.status) || lastStatus, fbMsg || lastMsg, fbModelUsed);
     }
     const fbData = await fbResp.json().catch(() => ({}));
     const fbText = extractGenerateContentText(fbData);
